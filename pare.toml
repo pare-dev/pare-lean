@@ -1,0 +1,8 @@
+version = 1
+
+[project]
+preset = "default"
+
+[governance]
+inline_config = "allow"
+require_suppression_reason = false

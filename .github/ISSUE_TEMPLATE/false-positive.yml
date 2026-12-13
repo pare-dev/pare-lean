@@ -1,0 +1,23 @@
+name: False Positive / Calibration Report
+description: Report an unexpected finding on idiomatic code
+labels: ["false-positive"]
+body:
+  - type: input
+    id: rule_id
+    attributes:
+      label: Rule ID
+      placeholder: "e.g. dedup/near-ast-clone"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Diagnostic Output (`--format json`)
+    validations:
+      required: true

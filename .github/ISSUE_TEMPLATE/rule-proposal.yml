@@ -1,0 +1,32 @@
+name: Rule Proposal (Three-Gate Test)
+description: Propose a new deterministic rule or extension
+labels: ["rule-proposal"]
+body:
+  - type: input
+    id: rule_id
+    attributes:
+      label: Proposed Rule ID (<namespace>/<kebab-slug>)
+      placeholder: "e.g. hygiene/mock-only-test or python/..."
+    validations:
+      required: true
+  - type: textarea
+    id: flagship_bypass
+    attributes:
+      label: Gate 1 — Non-Duplicative Fixture
+      description: Minimal code that PASSES flagship tools (e.g. ruff --select ALL + mypy --strict) yet should be caught.
+    validations:
+      required: true
+  - type: textarea
+    id: deterministic_check
+    attributes:
+      label: Gate 2 — Deterministic Minimal-Work Algorithm
+      description: How does this run locally via native AST/metadata without full builds or LLMs?
+    validations:
+      required: true
+  - type: textarea
+    id: false_positives
+    attributes:
+      label: Gate 3 — False-Positive & Escape-Hatch Analysis
+      description: Where might idiomatic code trigger this, and how should modes/circuit-breakers handle it?
+    validations:
+      required: true
