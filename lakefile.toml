@@ -1,0 +1,10 @@
+name = "pare-lean"
+version = "0.0.1"
+defaultTargets = ["pare-lean"]
+
+[[lean_lib]]
+name = "PareLean"
+
+[[lean_exe]]
+name = "pare-lean"
+root = "Main"
