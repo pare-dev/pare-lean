@@ -1,0 +1,24 @@
+name: Feature Request
+description: Suggest a new feature, CLI flag, or workflow enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the workflow gap or problem this feature would solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI flag, output format, or configuration behaviour you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: non_overlap
+    attributes:
+      label: Boundary check (`ANTI-OBJECTIVES.md`)
+      description: Confirm this does not duplicate a flagship formatter, type-checker, or compiler diagnostic.

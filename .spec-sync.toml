@@ -1,14 +1,21 @@
 spec_repo = "https://github.com/pare-dev/pare-spec"
-spec_ref = "52875fa"
+spec_ref = "10340ef"
 language = "lean"
 tool_name = "pare-lean"
 capabilities = ["dag", "dedup", "hygiene", "autofix"]
 
 managed_paths = [
   "LICENSE",
+  "AGENTS.md",
+  "CODE_OF_CONDUCT.md",
   "CONTRIBUTING.md",
+  "SECURITY.md",
+  "STABILITY.md",
   "docs/SPEC-CONTRACT.md",
   ".github/FUNDING.yml",
+  ".github/PULL_REQUEST_TEMPLATE.md",
+  ".github/ISSUE_TEMPLATE/bug_report.yml",
+  ".github/ISSUE_TEMPLATE/feature_request.yml",
   ".github/ISSUE_TEMPLATE/rule-proposal.yml",
   ".github/ISSUE_TEMPLATE/false-positive.yml",
 ]
