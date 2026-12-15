@@ -1,5 +1,5 @@
 spec_repo = "https://github.com/pare-dev/pare-spec"
-spec_ref = "10340ef"
+spec_ref = "5d229b8"
 language = "lean"
 tool_name = "pare-lean"
 capabilities = ["dag", "dedup", "hygiene", "autofix"]

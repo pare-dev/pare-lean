@@ -21,6 +21,7 @@ Use `pare` to navigate module topology, avoid duplicating existing helpers, and 
 - `0`: Pass (zero errors; strong/weak warnings may still be printed)
 - `1`: Policy error (`error` diagnostic)
 - `2`: Configuration or runtime error
+- **Target Environment Masking:** Configure `[rules.coverage.env]` in `pare.toml` to mask inactive OS, SDK/API-level, or custom target branches during coverage checks (unconfigured symbols stay active).
 <!-- END MANAGED: SKILL.base.md -->
 
 <!-- BEGIN MANAGED: overlays/lean.md -->
