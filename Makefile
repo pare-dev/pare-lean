@@ -6,10 +6,10 @@ build:
 	$(LAKE) build
 
 test: build
-	$(LAKE) exe pare-lean --version
+	$(LAKE) test
 
 dogfood: build
-	$(LAKE) exe pare-lean check
+	$(LAKE) exe pare-lean check --fail-on-warn
 
 check: build test dogfood
 

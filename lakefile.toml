@@ -1,6 +1,7 @@
 name = "pare-lean"
 version = "0.0.1"
 defaultTargets = ["pare-lean"]
+testDriver = "tests"
 
 [[lean_lib]]
 name = "PareLean"
@@ -8,3 +9,8 @@ name = "PareLean"
 [[lean_exe]]
 name = "pare-lean"
 root = "Main"
+
+[[lean_exe]]
+name = "tests"
+srcDir = "tests"
+root = "TestMain"

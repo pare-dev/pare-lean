@@ -1,0 +1,203 @@
+import PareLean.Config
+import PareLean.Directives
+import PareLean.Report
+
+namespace PareLean.Cli
+
+def version : String := "0.0.1"
+def specRef : String := "6ce00e6"
+
+inductive OutputFormat where
+  | text
+  | json
+  deriving Repr, BEq, DecidableEq
+
+structure CheckOptions where
+  paths : List String := []
+  format : OutputFormat := .text
+  failOnWarn : Bool := false
+  selectPatterns : List String := []
+  ignorePatterns : List String := []
+  configPath : Option String := none
+  strict : Bool := false
+  forbidInline : Bool := false
+  deriving Repr, BEq
+
+structure SkillInstallOptions where
+  dest : Option String := none
+  dryRun : Bool := false
+  deriving Repr, BEq
+
+inductive Command where
+  | version
+  | help
+  | check (opts : CheckOptions)
+  | skillInstall (opts : SkillInstallOptions)
+  deriving Repr, BEq
+
+private def parseCheckArgs (args : List String) (opts : CheckOptions) : Except String CheckOptions :=
+  match args with
+  | [] => return opts
+  | "--format" :: fmt :: rest =>
+    match fmt with
+    | "text" => parseCheckArgs rest { opts with format := .text }
+    | "json" => parseCheckArgs rest { opts with format := .json }
+    | other => throw s!"invalid --format value: {other} (expected text or json)"
+  | ["--format"] => throw "missing value for --format"
+  | "--fail-on-warn" :: rest => parseCheckArgs rest { opts with failOnWarn := true }
+  | "--strict" :: rest => parseCheckArgs rest { opts with strict := true }
+  | "--forbid-inline" :: rest => parseCheckArgs rest { opts with forbidInline := true }
+  | "--select" :: pat :: rest => parseCheckArgs rest { opts with selectPatterns := opts.selectPatterns ++ [pat] }
+  | ["--select"] => throw "missing value for --select"
+  | "--ignore" :: pat :: rest => parseCheckArgs rest { opts with ignorePatterns := opts.ignorePatterns ++ [pat] }
+  | ["--ignore"] => throw "missing value for --ignore"
+  | "--config" :: p :: rest => parseCheckArgs rest { opts with configPath := some p }
+  | ["--config"] => throw "missing value for --config"
+  | flag :: rest =>
+    if flag.startsWith "-" then
+      throw s!"unknown flag: {flag}"
+    else
+      parseCheckArgs rest { opts with paths := opts.paths ++ [flag] }
+
+private def parseSkillInstallArgs (args : List String) (opts : SkillInstallOptions) : Except String SkillInstallOptions :=
+  match args with
+  | [] => return opts
+  | "--dest" :: p :: rest => parseSkillInstallArgs rest { opts with dest := some p }
+  | ["--dest"] => throw "missing value for --dest"
+  | "--dry-run" :: rest => parseSkillInstallArgs rest { opts with dryRun := true }
+  | flag :: _ => throw s!"unknown flag for skill install: {flag}"
+
+def parseArgs (args : List String) : Except String Command :=
+  match args with
+  | [] => return .help
+  | ["--version"] | ["-V"] => return .version
+  | ["--help"] | ["-h"] => return .help
+  | "check" :: rest => do
+    let opts ← parseCheckArgs rest {}
+    return .check opts
+  | "skill" :: "install" :: rest => do
+    let opts ← parseSkillInstallArgs rest {}
+    return .skillInstall opts
+  | other :: _ => throw s!"unknown command or flag: {other}"
+
+private def ignoredDirNames : List String :=
+  [".git", ".lake", ".venv", "build", "dist", "node_modules", "target", "__pycache__"]
+
+partial def collectLeanFiles (path : System.FilePath) : IO (List System.FilePath) := do
+  if !(← path.pathExists) then
+    return []
+  if ← path.isDir then
+    let mut acc : List System.FilePath := []
+    let entries ← path.readDir
+    for entry in entries do
+      if ignoredDirNames.contains entry.fileName then
+        continue
+      let sub ← collectLeanFiles entry.path
+      acc := acc ++ sub
+    return acc
+  else if path.extension == some "lean" then
+    return [path]
+  else
+    return []
+
+private def filterBySelectIgnore (opts : CheckOptions) (diags : List Report.Diagnostic) : List Report.Diagnostic :=
+  diags.filter fun d =>
+    let selected := opts.selectPatterns.isEmpty || opts.selectPatterns.any (fun p => Directives.ruleMatches p d.ruleId)
+    let ignored := opts.ignorePatterns.any (fun p => Directives.ruleMatches p d.ruleId)
+    selected && !ignored
+
+private def runCheck (opts : CheckOptions) : IO UInt32 := do
+  let cwd ← IO.currentDir
+  let cfgRes ← Config.loadConfig (opts.configPath.map System.FilePath.mk) cwd
+  let cfg0 ← match cfgRes with
+    | .ok c => pure c
+    | .error err =>
+      IO.eprintln s!"pare-lean: config error: {err}"
+      return 2
+  let mut cfg := cfg0
+  if opts.strict then
+    cfg := { cfg with project := { cfg.project with preset := .strict } }
+  if opts.forbidInline then
+    cfg := { cfg with governance := { cfg.governance with forbidInlineSuppressions := true } }
+
+  let targetPaths := if opts.paths.isEmpty then [cwd] else opts.paths.map System.FilePath.mk
+  let mut files : List System.FilePath := []
+  for tp in targetPaths do
+    files := files ++ (← collectLeanFiles tp)
+
+  let mut allDiags : List Report.Diagnostic := []
+  for f in files do
+    let src ← IO.FS.readFile f
+    let fd := Directives.scanFile src
+    match Directives.applySuppressions cfg fd [] with
+    | .ok fileDiags => allDiags := allDiags ++ fileDiags
+    | .error err =>
+      IO.eprintln s!"pare-lean: inline config error in {f}: {err}"
+      return 2
+
+  let filtered := filterBySelectIgnore opts allDiags
+  let report := Report.mkReport version specRef filtered
+  match opts.format with
+  | .text => IO.println report.toText
+  | .json => IO.println report.toJson
+  return Report.exitCode report opts.failOnWarn
+
+private def defaultSkillContent : String :=
+  "# pare-lean\n\nDeterministic, zero-config structural hygiene for Lean 4.\n"
+
+private def runSkillInstall (opts : SkillInstallOptions) : IO UInt32 := do
+  let srcPath : System.FilePath := "skills/pare-lean/SKILL.md"
+  let content ← if ← srcPath.pathExists then IO.FS.readFile srcPath else pure defaultSkillContent
+  let destPath : System.FilePath ← match opts.dest with
+    | some d => pure (System.FilePath.mk d)
+    | none =>
+      let home := (← IO.getEnv "HOME").getD "."
+      pure (System.FilePath.mk home / ".gemini" / "config" / "skills" / "pare-lean" / "SKILL.md")
+  if ← destPath.pathExists then
+    let existing ← IO.FS.readFile destPath
+    if existing == content then
+      IO.println s!"skill already up-to-date: {destPath}"
+      return 0
+  if opts.dryRun then
+    IO.println s!"[dry-run] would install skill to {destPath}"
+    return 0
+  if let some parent := destPath.parent then
+    IO.FS.createDirAll parent
+  let tmpPath := System.FilePath.mk (destPath.toString ++ ".tmp")
+  IO.FS.writeFile tmpPath content
+  IO.FS.rename tmpPath destPath
+  IO.println s!"installed skill to {destPath}"
+  return 0
+
+def usageText : String :=
+  "Usage: pare-lean <command> [options]\n\n" ++
+  "Commands:\n" ++
+  "  check [paths...]    Run structural hygiene checks\n" ++
+  "  skill install       Install bundled pare-lean SKILL.md\n\n" ++
+  "Options:\n" ++
+  "  --version, -V       Print version\n" ++
+  "  --format text|json  Output format (default: text)\n" ++
+  "  --fail-on-warn      Exit 1 on strong warnings\n" ++
+  "  --select <pat>      Select rules matching pattern\n" ++
+  "  --ignore <pat>      Ignore rules matching pattern\n" ++
+  "  --config <path>     Explicit pare.toml path\n" ++
+  "  --strict            Use strict preset\n" ++
+  "  --forbid-inline     Forbid inline suppressions\n"
+
+def run (args : List String) : IO UInt32 := do
+  match parseArgs args with
+  | .error err =>
+    IO.eprintln s!"pare-lean: {err}"
+    return 2
+  | .ok .version =>
+    IO.println s!"pare-lean {version}"
+    return 0
+  | .ok .help =>
+    IO.println usageText
+    return 0
+  | .ok (.check opts) =>
+    runCheck opts
+  | .ok (.skillInstall opts) =>
+    runSkillInstall opts
+
+end PareLean.Cli
