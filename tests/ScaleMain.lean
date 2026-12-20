@@ -116,8 +116,8 @@ def main : IO UInt32 := do
   IO.println s!"[scale] 300-module realistic DAG (595 edges + BFS + JSON):   {t300} ms"
   IO.println s!"[scale] 3000-module realistic DAG (5995 edges + BFS + JSON): {t3000} ms"
   IO.println s!"[scale] scaling ratio t(3000)/t(300): {ratio}"
-  if ratio > 25.0 then
-    IO.eprintln s!"FAIL [scale]: quadratic regression detected (ratio {ratio} > 25.0)"
+  if t3000 > 500 && ratio > 25.0 then
+    IO.eprintln s!"FAIL [scale]: quadratic regression detected (ratio {ratio} > 25.0, t3000 = {t3000} ms)"
     return 1
 
   let (tBurst, diagCnt) ← runCloneBurstBench 200

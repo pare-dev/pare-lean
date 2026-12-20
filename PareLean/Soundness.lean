@@ -193,9 +193,91 @@ private def checkTheoremSig (relPath thmName : String) (sigLine sigCol : Nat) (s
       }
   return none
 
-/-- Run `lean/silenced-non-validity` and `hygiene/tautological-check` on a single Lean 4 file. -/
-def checkFile (cfg : Config.Config) (relPath src : String) : List Report.Diagnostic := Id.run do
-  let toks := tokenize src
+private def isOperandBoundary (isLhs : Bool) (t : Token) : Bool :=
+  let shared := [",", ";", "&&", "||", "==", "!=", "|", "then", "else", "do", "where", "by"]
+  if shared.contains t.text then true
+  else if isLhs then
+    ["(", "[", "{", ":=", "=>", "if", "return", "guard", "assert", "assert!"].contains t.text
+  else
+    [")", "]", "}"].contains t.text
+
+/-- Extract the full operand token sequence immediately to the left of an operator at index `opIdx`,
+    respecting balanced parentheses/brackets/braces. -/
+private def extractLhsOperand (toks : Array Token) (opIdx : Nat) : Array Token := Id.run do
+  if opIdx == 0 then return #[]
+  let opLine := toks[opIdx]!.line
+  let mut j : Nat := opIdx
+  let mut depth : Nat := 0
+  let mut rev : Array Token := #[]
+  while j > 0 do
+    j := j - 1
+    let tk := toks[j]!
+    if depth == 0 && tk.line != opLine then
+      break
+    if tk.text == ")" || tk.text == "]" || tk.text == "}" then
+      depth := depth + 1
+      rev := rev.push tk
+    else if tk.text == "(" || tk.text == "[" || tk.text == "{" then
+      if depth == 0 then
+        break
+      depth := depth - 1
+      rev := rev.push tk
+    else if depth == 0 && isOperandBoundary true tk then
+      break
+    else
+      rev := rev.push tk
+  return rev.reverse
+
+/-- Extract the full operand token sequence immediately to the right of an operator at index `opIdx`,
+    respecting balanced parentheses/brackets/braces. -/
+private def extractRhsOperand (toks : Array Token) (opIdx : Nat) : Array Token := Id.run do
+  let n := toks.size
+  if opIdx + 1 >= n then return #[]
+  let opLine := toks[opIdx]!.line
+  let mut j : Nat := opIdx + 1
+  let mut depth : Nat := 0
+  let mut out : Array Token := #[]
+  while j < n do
+    let tk := toks[j]!
+    if depth == 0 && tk.line != opLine then
+      break
+    if tk.text == "(" || tk.text == "[" || tk.text == "{" then
+      depth := depth + 1
+      out := out.push tk
+    else if tk.text == ")" || tk.text == "]" || tk.text == "}" then
+      if depth == 0 then
+        break
+      depth := depth - 1
+      out := out.push tk
+    else if depth == 0 && isOperandBoundary false tk then
+      break
+    else
+      out := out.push tk
+    j := j + 1
+  return out
+
+/-- Detect `admit` in genuine standalone tactic position (preceded by a tactic
+    introducer/separator or indented at start of line, and not followed by arguments,
+    `:`, or `:=` on the same tactic segment). -/
+private def isTacticPositionAdmit (toks : Array Token) (idx : Nat) : Bool :=
+  let t := toks[idx]!
+  let precededByTacticIntro : Bool :=
+    if idx == 0 then false
+    else
+      let prev := toks[idx - 1]!
+      if prev.line < t.line then
+        t.col > 1
+      else
+        ["by", ";", "·", "=>", "<;>", "then", "else"].contains prev.text
+  let standaloneOnSegment : Bool :=
+    if idx + 1 >= toks.size then true
+    else
+      let nxt := toks[idx + 1]!
+      nxt.line > t.line || [";", ")", "]", "}", "<;>"].contains nxt.text
+  precededByTacticIntro && standaloneOnSegment
+
+/-- Run `lean/silenced-non-validity` and `hygiene/tautological-check` on a pre-tokenized Lean 4 file. -/
+def checkTokens (cfg : Config.Config) (relPath : String) (toks : Array Token) : List Report.Diagnostic := Id.run do
   let n := toks.size
   let mut diags : Array Report.Diagnostic := #[]
   let mut i : Nat := 0
@@ -203,8 +285,8 @@ def checkFile (cfg : Config.Config) (relPath src : String) : List Report.Diagnos
   while i < n do
     let t := toks[i]!
 
-    -- 1. lean/silenced-non-validity: sorry, admit, sorryAx
-    if t.kind == .ident && (t.text == "sorry" || t.text == "admit" || t.text == "sorryAx") then
+    -- 1. lean/silenced-non-validity: sorry, sorryAx, and tactic-position admit
+    if t.kind == .ident && (t.text == "sorry" || t.text == "sorryAx" || (t.text == "admit" && isTacticPositionAdmit toks i)) then
       diags := diags.push {
         ruleId := "lean/silenced-non-validity"
         severity := .error
@@ -280,24 +362,28 @@ def checkFile (cfg : Config.Config) (relPath src : String) : List Report.Diagnos
         if let some d := checkTheoremSig relPath thmName t.line t.col sigToks then
           diags := diags.push d
 
-    -- 5. hygiene/tautological-check: self-comparison (x == x) or constant comparison (1 == 1, true == true)
+    -- 5. hygiene/tautological-check: self-comparison (x == x, (x + 1) == (x + 1)) or constant comparison (1 == 1)
     if t.kind == .op && t.text == "==" && i > 0 && i + 1 < n then
-      let lhs := toks[i - 1]!
-      let rhs := toks[i + 1]!
-      let isSimpleAtom (tk : Token) : Bool :=
-        tk.kind == .ident || tk.kind == .number
-      if isSimpleAtom lhs && isSimpleAtom rhs && lhs.text == rhs.text then
-        diags := diags.push {
-          ruleId := "hygiene/tautological-check"
-          severity := .error
-          strength := .hard
-          file := relPath
-          line := t.line
-          col := lhs.col
-          message := s!"Tautological comparison `{lhs.text} == {rhs.text}`"
-          fingerprint := Sha256.fingerprint "hygiene/tautological-check" relPath s!"eq:{lhs.text}=={rhs.text}:{t.line}"
-          hint := some "Compare distinct values instead of a tautological self-comparison"
-        }
+      let lhsToks := extractLhsOperand toks i
+      let rhsToks := extractRhsOperand toks i
+      if !lhsToks.isEmpty && lhsToks.size == rhsToks.size then
+        let lhsTexts := lhsToks.map (·.text)
+        let rhsTexts := rhsToks.map (·.text)
+        -- Skip Lean 4 section/wildcard placeholders (`· == ·`, `_ == _`)
+        if lhsTexts == rhsTexts && !(lhsTexts.any (fun s => s == "·" || s == "_")) then
+          let exprStr := String.intercalate " " lhsTexts.toList
+          let firstLhs := lhsToks[0]!
+          diags := diags.push {
+            ruleId := "hygiene/tautological-check"
+            severity := .error
+            strength := .hard
+            file := relPath
+            line := t.line
+            col := firstLhs.col
+            message := s!"Tautological comparison `{exprStr} == {exprStr}`"
+            fingerprint := Sha256.fingerprint "hygiene/tautological-check" relPath s!"eq:{exprStr}=={exprStr}:{t.line}"
+            hint := some "Compare distinct values instead of a tautological self-comparison"
+          }
 
     -- 6. hygiene/tautological-check: always-true assertion (`assert True` / `assert! true`)
     if t.kind == .ident && (t.text == "assert" || t.text == "assert!") && i + 1 < n then
@@ -318,5 +404,9 @@ def checkFile (cfg : Config.Config) (relPath src : String) : List Report.Diagnos
     i := i + 1
 
   return diags.toList
+
+/-- Run `lean/silenced-non-validity` and `hygiene/tautological-check` on a single Lean 4 file. -/
+def checkFile (cfg : Config.Config) (relPath src : String) : List Report.Diagnostic :=
+  checkTokens cfg relPath (tokenize src)
 
 end PareLean.Soundness

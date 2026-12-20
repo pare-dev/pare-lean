@@ -10,6 +10,7 @@ namespace PareLean.Dedup
 
 open PareLean.StrUtil
 
+/-- Compact per-declaration metadata retained across files (no raw token/shingle strings). -/
 structure DeclInfo where
   file : String
   line : Nat
@@ -17,9 +18,9 @@ structure DeclInfo where
   name : String
   isPrivate : Bool
   params : Array String
-  normTokens : Array String
+  normTokenCount : Nat
   bodyHash : String
-  shingles : Array String
+  shingleHashes : Array UInt64
   deriving Repr, BEq, Inhabited
 
 private def isLeanKeyword (s : String) : Bool :=
@@ -37,6 +38,13 @@ private def isTopLevelStop (s : String) : Bool :=
   | "instance" | "namespace" | "section" | "end" | "private" | "protected"
   | "partial" | "noncomputable" | "axiom" | "opaque" | "macro" | "syntax" | "elab" => true
   | _ => false
+
+private def fnv1a64 (s : String) : UInt64 := Id.run do
+  let mut h : UInt64 := 14695981039346656037
+  for b in s.toUTF8 do
+    h := h ^^^ b.toUInt64
+    h := h * 1099511628211
+  return h
 
 private def normalizeTokens (toks : Array Soundness.Token) : Array String := Id.run do
   let mut idMap : Std.HashMap String String := {}
@@ -59,21 +67,24 @@ private def normalizeTokens (toks : Array Soundness.Token) : Array String := Id.
           out := out.push sym
   return out
 
-private def computeShingles (normToks : Array String) : Array String := Id.run do
+private def computeShingleHashes (normToks : Array String) (maxShingles : Nat := 32) : Array UInt64 := Id.run do
   if normToks.size < 3 then
     return #[]
-  let mut seen : Std.HashSet String := {}
-  let mut out : Array String := #[]
-  for i in [0:(normToks.size - 2)] do
-    let sh := normToks[i]! ++ " " ++ normToks[i + 1]! ++ " " ++ normToks[i + 2]!
+  let total := normToks.size - 2
+  let step := max 1 (total / maxShingles)
+  let mut seen : Std.HashSet UInt64 := {}
+  let mut out : Array UInt64 := #[]
+  let mut i : Nat := 0
+  while i < total && out.size < maxShingles do
+    let sh := fnv1a64 (normToks[i]! ++ " " ++ normToks[i + 1]! ++ " " ++ normToks[i + 2]!)
     if !seen.contains sh then
       seen := seen.insert sh
       out := out.push sh
+    i := i + step
   return out
 
-/-- Extract Lean declarations (`def`, `theorem`, `lemma`, `abbrev`) from a file's token stream. -/
-def extractDecls (relPath src : String) : Array DeclInfo := Id.run do
-  let toks := Soundness.tokenize src
+/-- Extract compact Lean declarations (`def`, `theorem`, `lemma`, `abbrev`) from a pre-tokenized file. -/
+def extractDeclsFromTokens (relPath : String) (toks : Array Soundness.Token) (minStatements : Nat := 8) : Array DeclInfo := Id.run do
   let n := toks.size
   let mut decls : Array DeclInfo := #[]
   let mut i : Nat := 0
@@ -84,7 +95,6 @@ def extractDecls (relPath src : String) : Array DeclInfo := Id.run do
       let isPriv := (i > 0 && toks[i - 1]!.text == "private") || (i > 1 && toks[i - 2]!.text == "private")
       let nameTok := toks[i + 1]!
       let declName := nameTok.text
-      -- Collect parameter names inside `(...)` before `:` or `:=`
       let mut j := i + 2
       let mut params : Array String := #[]
       let mut parenDepth : Nat := 0
@@ -108,21 +118,36 @@ def extractDecls (relPath src : String) : Array DeclInfo := Id.run do
           if tj.col == 1 && tj.kind == .ident && isTopLevelStop tj.text then
             break
           j := j + 1
-        let bodyToks := toks.extract bodyStart j
-        let norm := normalizeTokens bodyToks
-        let bodyHash := Sha256.hashString (String.intercalate " " norm.toList)
-        let shingles := computeShingles norm
-        decls := decls.push {
-          file := relPath
-          line := t.line
-          col := t.col
-          name := declName
-          isPrivate := isPriv
-          params := params
-          normTokens := norm
-          bodyHash := bodyHash
-          shingles := shingles
-        }
+        let bodyLen := j - bodyStart
+        -- Only hash/shingle bodies meeting the minStatements floor; keep tiny public decls for duplicate-symbol
+        if bodyLen >= minStatements then
+          let bodyToks := toks.extract bodyStart j
+          let norm := normalizeTokens bodyToks
+          let bodyHash := Sha256.hashString (String.intercalate " " norm.toList)
+          let shHashes := computeShingleHashes norm
+          decls := decls.push {
+            file := relPath
+            line := t.line
+            col := t.col
+            name := declName
+            isPrivate := isPriv
+            params := params
+            normTokenCount := norm.size
+            bodyHash := bodyHash
+            shingleHashes := shHashes
+          }
+        else if !isPriv then
+          decls := decls.push {
+            file := relPath
+            line := t.line
+            col := t.col
+            name := declName
+            isPrivate := false
+            params := #[]
+            normTokenCount := bodyLen
+            bodyHash := ""
+            shingleHashes := #[]
+          }
         i := j
       else
         i := i + 1
@@ -130,15 +155,19 @@ def extractDecls (relPath src : String) : Array DeclInfo := Id.run do
       i := i + 1
   return decls
 
-private def jaccardPct (a b : Array String) : Nat := Id.run do
+/-- Extract compact Lean declarations from source text. -/
+def extractDecls (relPath src : String) (minStatements : Nat := 8) : Array DeclInfo :=
+  extractDeclsFromTokens relPath (Soundness.tokenize src) minStatements
+
+private def jaccardPct [BEq α] [Hashable α] (a b : Array α) : Nat := Id.run do
   if a.isEmpty && b.isEmpty then
     return 100
   if a.isEmpty || b.isEmpty then
     return 0
-  let mut setA : Std.HashSet String := {}
+  let mut setA : Std.HashSet α := {}
   for x in a do setA := setA.insert x
   let mut inter : Nat := 0
-  let mut setB : Std.HashSet String := {}
+  let mut setB : Std.HashSet α := {}
   for y in b do
     if !setB.contains y then
       setB := setB.insert y
@@ -182,9 +211,10 @@ def checkDedup (cfg : Config.Config) (decls : Array DeclInfo) : List Report.Diag
   let mut byHash : Std.HashMap String (Array Nat) := {}
   for idx in [0:decls.size] do
     let d := decls[idx]!
-    if d.normTokens.size >= minToks then
+    if d.normTokenCount >= minToks && !d.bodyHash.isEmpty then
       let prev := (byHash.get? d.bodyHash).getD #[]
-      byHash := byHash.insert d.bodyHash (prev.push idx)
+      if prev.size <= threshold + 1 then
+        byHash := byHash.insert d.bodyHash (prev.push idx)
 
   let mut exactPairs : Std.HashSet (Nat × Nat) := {}
   let mut exactDiags : Array Report.Diagnostic := #[]
@@ -225,7 +255,8 @@ def checkDedup (cfg : Config.Config) (decls : Array DeclInfo) : List Report.Diag
     let d := decls[idx]!
     if !d.isPrivate && !cfg.dedup.ignoreSymbols.contains d.name then
       let prev := (byName.get? d.name).getD #[]
-      byName := byName.insert d.name (prev.push idx)
+      if prev.size <= threshold + 1 then
+        byName := byName.insert d.name (prev.push idx)
 
   let mut dupDiags : Array Report.Diagnostic := #[]
   let mut dupBurst : Bool := false
@@ -262,10 +293,11 @@ def checkDedup (cfg : Config.Config) (decls : Array DeclInfo) : List Report.Diag
   let mut byPrefix : Std.HashMap String (Array Nat) := {}
   for idx in [0:decls.size] do
     let d := decls[idx]!
-    if d.params.size >= 1 && d.normTokens.size >= minToks then
+    if d.params.size >= 1 && d.normTokenCount >= minToks then
       let pfx := takeStr d.name 2
       let prev := (byPrefix.get? pfx).getD #[]
-      byPrefix := byPrefix.insert pfx (prev.push idx)
+      if prev.size <= threshold * 4 then
+        byPrefix := byPrefix.insert pfx (prev.push idx)
 
   let mut sigDiags : Array Report.Diagnostic := #[]
   let mut sigBurst : Bool := false
@@ -282,7 +314,7 @@ def checkDedup (cfg : Config.Config) (decls : Array DeclInfo) : List Report.Diag
           if d1.file != d2.file && d1.name != d2.name then
             if nameSimilarityPct d1.name d2.name >= 80 &&
                jaccardPct d1.params d2.params >= 75 &&
-               jaccardPct d1.shingles d2.shingles >= 35 then
+               jaccardPct d1.shingleHashes d2.shingleHashes >= 35 then
               if sigDiags.size < threshold then
                 sigDiags := sigDiags.push {
                   ruleId := "dedup/similar-signature"
@@ -306,15 +338,14 @@ def checkDedup (cfg : Config.Config) (decls : Array DeclInfo) : List Report.Diag
   else
     out := out ++ sigDiags
 
-  -- 4. dedup/near-ast-clone (inverted shingle index, bounded by burst_threshold)
-  let mut byShingle : Std.HashMap String (Array Nat) := {}
+  -- 4. dedup/near-ast-clone (inverted UInt64 shingle index, bounded by burst_threshold)
+  let mut byShingle : Std.HashMap UInt64 (Array Nat) := {}
   for idx in [0:decls.size] do
     let d := decls[idx]!
-    if d.normTokens.size >= minToks && d.shingles.size >= 3 then
-      -- Index first 4 shingles for fast candidate generation
-      let cap := min d.shingles.size 4
+    if d.normTokenCount >= minToks && d.shingleHashes.size >= 3 then
+      let cap := min d.shingleHashes.size 4
       for sIdx in [0:cap] do
-        let sh := d.shingles[sIdx]!
+        let sh := d.shingleHashes[sIdx]!
         let prev := (byShingle.get? sh).getD #[]
         if prev.size <= threshold * 3 then
           byShingle := byShingle.insert sh (prev.push idx)
@@ -333,7 +364,7 @@ def checkDedup (cfg : Config.Config) (decls : Array DeclInfo) : List Report.Diag
           checkedPairs := checkedPairs.insert (i1, i2)
           let d1 := decls[i1]!
           let d2 := decls[i2]!
-          if d1.bodyHash != d2.bodyHash && jaccardPct d1.shingles d2.shingles >= 85 then
+          if d1.bodyHash != d2.bodyHash && jaccardPct d1.shingleHashes d2.shingleHashes >= 85 then
             if nearDiags.size < threshold then
               nearDiags := nearDiags.push {
                 ruleId := "dedup/near-ast-clone"

@@ -311,6 +311,21 @@ private def testTautologicalCheckConformance : IO Unit := do
   let d4 := Soundness.checkFile Config.default "T.lean" "def ok (got want : Nat) : Bool := got == want\n"
   assertEq "taut-distinct-pass" d4.length 0
 
+  -- Regression: function application on LHS ending with same token as RHS (openai/math Solver.lean)
+  let dApp := Soundness.checkFile Config.default "Solver.lean" "def f := do guard (color.getD w v == v)\n"
+  assertEq "taut-fn-app-lhs-pass" dApp.length 0
+
+  -- Regression: Lean 4 centered-dot section notation `· == ·` and `_ == _` wildcard
+  let dDot := Soundness.checkFile Config.default "DSLLogic.lean" "def f := (h.map₂ g (· == ·)).test\n"
+  assertEq "taut-centered-dot-pass" dDot.length 0
+  let dHole := Soundness.checkFile Config.default "FetchSlot.lean" "def f := _ == _\n"
+  assertEq "taut-wildcard-hole-pass" dHole.length 0
+
+  -- Regression: parenthesized compound self-comparison still flagged
+  let dCompound := Soundness.checkFile Config.default "T.lean" "def c (x : Nat) : Bool := (x + 1) == (x + 1)\n"
+  assertEq "taut-compound-self-eq-count" dCompound.length 1
+  assertEq "taut-compound-self-eq-rule" dCompound.head!.ruleId "hygiene/tautological-check"
+
   -- Vacuous Lean theorems: False → P and P → True
   let d5 := Soundness.checkFile Config.default "T.lean" "theorem foo (P : Prop) : False → P := fun h => False.elim h\n"
   assertEq "taut-vacuous-false-count" d5.length 1
@@ -347,6 +362,22 @@ private def testAdversarialSoundnessAndImports : IO Unit := do
   -- Expect 4 diagnostics: 3 sorry + 1 myCustomAxiom (propext is whitelisted)
   assertEq "adv-bad-soundness-count" badDiags.length 4
   assertTrue "adv-bad-all-soundness" (badDiags.all (fun d => d.ruleId == "lean/silenced-non-validity"))
+
+  -- Regression: `admit` as structure field/variable/argument vs genuine tactic uses
+  let admitNonTacticSrc :=
+    "structure Gate where\n" ++
+    "  admit {p} : Fund X p → Admissible X p\n" ++
+    "def mkGate : Gate := { admit := admissible }\n" ++
+    "def packet (ready : admit 0 x) := let bottom : Admissible admit 0 := f admit data[1]!\n"
+  assertEq "adv-admit-non-tactic-pass" (Soundness.checkFile Config.default "Gate.lean" admitNonTacticSrc).length 0
+
+  let admitTacticSrc :=
+    "theorem badAdmit1 : 1 = 2 := by admit\n" ++
+    "theorem badAdmit2 : 1 = 2 := by simp; admit\n" ++
+    "theorem badAdmit3 : 1 = 2 := by\n  admit\n"
+  let admitTacticDiags := Soundness.checkFile Config.default "BadAdmit.lean" admitTacticSrc
+  assertEq "adv-admit-tactic-count" admitTacticDiags.length 3
+  assertTrue "adv-admit-tactic-all-rule" (admitTacticDiags.all (fun d => d.ruleId == "lean/silenced-non-validity"))
 
 private def testDagRules : IO Unit := do
   -- 1. Cycle detection: A -> B -> A

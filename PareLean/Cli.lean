@@ -142,52 +142,102 @@ structure CheckResult where
   report : Report.Report
   deriving Repr, BEq
 
-/-- Run the full M1.5 check pipeline (discovery + pruning, `dag/*`, `dedup/*`,
-    `lean/silenced-non-validity`, `hygiene/tautological-check`, inline directives,
-    governance locks, and optional baseline filtering) on a directory or file. -/
-def checkTargetWithStats (root : System.FilePath) (cfg : Config.Config)
-    (selectPatterns : List String := []) (ignorePatterns : List String := [])
-    (baseline : Option Baseline.Baseline := none) : IO (Except String CheckResult) := do
-  let files ← Discovery.discoverLeanFiles root cfg.project.excludeDirs
-  let mut modules : Array Dag.ModuleInfo := #[]
-  let mut allDecls : Array Dedup.DeclInfo := #[]
-  let mut fileData : Array (String × Directives.FileDirectives × List Report.Diagnostic) := #[]
-  let mut totalEdges : Nat := 0
+private structure ChunkResult where
+  modules : Array Dag.ModuleInfo := #[]
+  decls : Array Dedup.DeclInfo := #[]
+  sparseDirectives : Array (String × Directives.FileDirectives) := #[]
+  diags : Array Report.Diagnostic := #[]
+  edges : Nat := 0
 
-  for f in files do
+private def processFileChunk (root : System.FilePath) (cfg : Config.Config)
+    (files : Array System.FilePath) (start stop : Nat) : IO (Except String ChunkResult) := do
+  let mut res : ChunkResult := {}
+  for idx in [start:stop] do
+    let f := files[idx]!
     let src ← IO.FS.readFile f
     let rel := Discovery.relativePath root f
     let modName := Discovery.moduleNameOfRelPath rel
     let imports := Dag.parseImports src
-    totalEdges := totalEdges + imports.length
     let fd := Directives.scanFile src
-    let soundDiags := Soundness.checkFile cfg rel src
-    let decls := Dedup.extractDecls rel src
-    allDecls := allDecls ++ decls
-    modules := modules.push { relPath := rel, modName := modName, imports := imports }
-    fileData := fileData.push (rel, fd, soundDiags)
+    let toks := Soundness.tokenize src
+    let soundDiags := Soundness.checkTokens cfg rel toks
+    let decls := Dedup.extractDeclsFromTokens rel toks cfg.dedup.minStatements
+    match Directives.applySuppressions cfg fd soundDiags with
+    | .ok applied =>
+      res := { res with
+        diags := res.diags ++ applied.toArray
+        modules := res.modules.push { relPath := rel, modName := modName, imports := imports }
+        decls := res.decls ++ decls
+        edges := res.edges + imports.length
+        sparseDirectives :=
+          if !fd.directives.isEmpty || !fd.inlineBlocks.isEmpty then
+            res.sparseDirectives.push (rel, fd)
+          else
+            res.sparseDirectives
+      }
+    | .error err => return .error s!"inline config error in {rel}: {err}"
+  return .ok res
+
+/-- Run the full check pipeline streaming per file across bounded worker tasks:
+    tokenize once, apply per-file soundness/tautology/directive checks immediately,
+    retain only compact DAG/Dedup metadata and sparse non-empty directives, and merge
+    in deterministic file-index order. -/
+def checkTargetWithStats (root : System.FilePath) (cfg : Config.Config)
+    (selectPatterns : List String := []) (ignorePatterns : List String := [])
+    (baseline : Option Baseline.Baseline := none) : IO (Except String CheckResult) := do
+  let filesList ← Discovery.discoverLeanFiles root cfg.project.excludeDirs
+  let files := filesList.toArray
+  let n := files.size
+
+  let mut chunkResults : Array ChunkResult := #[]
+  if n < 32 then
+    match ← processFileChunk root cfg files 0 n with
+    | .ok cr => chunkResults := #[cr]
+    | .error err => return .error err
+  else
+    let numWorkers := min 8 n
+    let chunkSize := (n + numWorkers - 1) / numWorkers
+    let mut tasks : Array (Task (Except IO.Error (Except String ChunkResult))) := #[]
+    for w in [0:numWorkers] do
+      let start := w * chunkSize
+      let stop := min n (start + chunkSize)
+      if start < stop then
+        let t ← IO.asTask (prio := .dedicated) (processFileChunk root cfg files start stop)
+        tasks := tasks.push t
+    for t in tasks do
+      match ← IO.ofExcept (← IO.wait t) with
+      | .ok cr => chunkResults := chunkResults.push cr
+      | .error err => return .error err
+
+  let mut modules : Array Dag.ModuleInfo := #[]
+  let mut allDecls : Array Dedup.DeclInfo := #[]
+  let mut sparseDirectives : Std.HashMap String Directives.FileDirectives := {}
+  let mut allDiags : Array Report.Diagnostic := #[]
+  let mut totalEdges : Nat := 0
+  for cr in chunkResults do
+    modules := modules ++ cr.modules
+    allDecls := allDecls ++ cr.decls
+    allDiags := allDiags ++ cr.diags
+    totalEdges := totalEdges + cr.edges
+    for (rel, fd) in cr.sparseDirectives do
+      sparseDirectives := sparseDirectives.insert rel fd
 
   let dagDiags := Dag.checkDag cfg modules
   let dedupDiags := Dedup.checkDedup cfg allDecls
-  let mut crossByFile : Std.HashMap String (List Report.Diagnostic) := {}
   for d in (dagDiags ++ dedupDiags) do
-    let prev := (crossByFile.get? d.file).getD []
-    crossByFile := crossByFile.insert d.file (d :: prev)
+    let fd := (sparseDirectives.get? d.file).getD {}
+    match Directives.applySuppressions cfg fd [d] with
+    | .ok applied =>
+      for ad in applied do
+        allDiags := allDiags.push ad
+    | .error err => return .error s!"inline config error in {d.file}: {err}"
 
-  let mut allDiags : List Report.Diagnostic := []
-  for (rel, fd, soundDiags) in fileData do
-    let fileCrossDiags := (crossByFile.get? rel).getD []
-    let rawDiags := fileCrossDiags ++ soundDiags
-    match Directives.applySuppressions cfg fd rawDiags with
-    | .ok applied => allDiags := allDiags ++ applied
-    | .error err => return .error s!"inline config error in {rel}: {err}"
-
-  let filtered := filterBySelectIgnore selectPatterns ignorePatterns allDiags
+  let filtered := filterBySelectIgnore selectPatterns ignorePatterns allDiags.toList
   let finalDiags := match baseline with
     | some b => Baseline.filterDiagnostics b filtered
     | none => filtered
   return .ok {
-    discoveredFiles := files.length
+    discoveredFiles := n
     parsedEdges := totalEdges
     report := Report.mkReport toolVersion toolSpecRef finalDiags
   }
