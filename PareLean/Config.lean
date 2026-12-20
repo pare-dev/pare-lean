@@ -36,10 +36,16 @@ structure LeanExtConfig where
   maxProbeHeartbeats : Nat := 20000
   deriving Repr, BEq
 
+structure DagConfig where
+  layers : List String := []
+  maxTransitiveImports : Nat := 25
+  deriving Repr, BEq
+
 structure Config where
   version : Nat := 1
   project : ProjectConfig := {}
   governance : GovernanceConfig := {}
+  dag : DagConfig := {}
   leanExt : LeanExtConfig := {}
   ruleOverrides : List (String × RuleLevel) := []
   deriving Repr, BEq
@@ -212,7 +218,21 @@ private def applyEntry (cfg : Config) (sec key val : String) (allowGovernance : 
     | "require_suppression_reason" =>
       return { cfg with governance := { cfg.governance with requireSuppressionReason := ← parseBool val } }
     | other => throw s!"unknown [governance] key: {other}"
-  | "rules.dag" | "rules.dedup" | "rules.hygiene" =>
+  | "rules.dag" =>
+    match key with
+    | "layers" =>
+      return { cfg with dag := { cfg.dag with layers := ← parseStringArray val } }
+    | "max_transitive_imports" =>
+      return { cfg with dag := { cfg.dag with maxTransitiveImports := ← parseNat val } }
+    | _ =>
+      if val.trim.startsWith "\"" then
+        match parseRuleLevel val with
+        | .ok lvl =>
+          return { cfg with ruleOverrides := cfg.ruleOverrides ++ [("dag/" ++ key, lvl)] }
+        | .error _ => return cfg
+      else
+        return cfg
+  | "rules.dedup" | "rules.hygiene" =>
     let ns := sec.drop 6 -- strip "rules."
     -- Accept numeric/string/array tuning knobs or rule severity overrides
     if val.trim.startsWith "\"" then

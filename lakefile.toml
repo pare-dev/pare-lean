@@ -14,3 +14,8 @@ root = "Main"
 name = "tests"
 srcDir = "tests"
 root = "TestMain"
+
+[[lean_exe]]
+name = "test-scale"
+srcDir = "tests"
+root = "ScaleMain"

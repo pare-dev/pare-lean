@@ -1,0 +1,73 @@
+namespace PareLean.Discovery
+
+def defaultIgnoredDirs : List String :=
+  [".git", ".lake", ".venv", "build", "dist", "node_modules", "target", "__pycache__"]
+
+def normalizeSlashes (s : String) : String :=
+  s.map (fun c => if c == '\\' then '/' else c)
+
+/-- Match simple exclude glob patterns (e.g. `**/fixtures/**`, `**/generated/**`, `foo/bar`). -/
+def matchesExcludePattern (relPath segment : String) (pat : String) : Bool :=
+  let p := normalizeSlashes pat
+  let r := normalizeSlashes relPath
+  if p.startsWith "**/" && p.endsWith "/**" then
+    let mid := (p.drop 3).dropRight 3
+    segment == mid || (r.splitOn ("/" ++ mid ++ "/")).length > 1 || r.startsWith (mid ++ "/") || r == mid
+  else if p.startsWith "**/" then
+    let suf := p.drop 3
+    segment == suf || r.endsWith ("/" ++ suf) || r == suf
+  else if p.endsWith "/**" then
+    let pre := p.dropRight 3
+    segment == pre || r.startsWith (pre ++ "/") || r == pre
+  else
+    segment == p || r == p
+
+def isExcluded (relPath segment : String) (excludePatterns : List String) : Bool :=
+  defaultIgnoredDirs.contains segment ||
+  excludePatterns.any (matchesExcludePattern relPath segment)
+
+def relativePath (root file : System.FilePath) : String :=
+  let r := normalizeSlashes root.toString
+  let f := normalizeSlashes file.toString
+  let prefixWithSlash := if r.endsWith "/" then r else r ++ "/"
+  if f.startsWith prefixWithSlash then
+    f.drop prefixWithSlash.length
+  else if f == r then
+    ""
+  else
+    f
+
+def moduleNameOfRelPath (rel : String) : String :=
+  let norm := normalizeSlashes rel
+  let withoutExt := if norm.endsWith ".lean" then norm.dropRight 5 else norm
+  String.intercalate "." ((withoutExt.splitOn "/").filter (fun s => !s.isEmpty && s != "."))
+
+/-- Recursively discover `.lean` files from `root`, pruning ignored and excluded
+    directories at traversal time (never descending into pruned directories). -/
+partial def discoverLeanFiles (root : System.FilePath) (excludePatterns : List String := []) : IO (List System.FilePath) := do
+  if !(← root.pathExists) then
+    return []
+  if !(← root.isDir) then
+    if root.extension == some "lean" then
+      return [root]
+    else
+      return []
+  let mut acc : Array System.FilePath := #[]
+  let rec walk (dir : System.FilePath) (relPrefix : String) (acc : Array System.FilePath) : IO (Array System.FilePath) := do
+    let entries ← dir.readDir
+    let mut cur := acc
+    for entry in entries do
+      let name := entry.fileName
+      let rel := if relPrefix.isEmpty then name else relPrefix ++ "/" ++ name
+      if isExcluded rel name excludePatterns then
+        continue
+      if ← entry.path.isDir then
+        cur ← walk entry.path rel cur
+      else if entry.path.extension == some "lean" then
+        cur := cur.push entry.path
+    return cur
+  acc ← walk root "" acc
+  let sorted := acc.qsort (fun a b => normalizeSlashes a.toString < normalizeSlashes b.toString)
+  return sorted.toList
+
+end PareLean.Discovery

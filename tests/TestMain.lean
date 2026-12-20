@@ -1,8 +1,12 @@
 import PareLean
 
+open PareLean
 open PareLean.Report
 open PareLean.Config
 open PareLean.Directives
+open PareLean.Discovery
+open PareLean.Dag
+open PareLean.Soundness
 open PareLean.Cli
 
 private def assertEq [BEq α] [Repr α] (label : String) (actual expected : α) : IO Unit := do
@@ -260,7 +264,7 @@ private def testMetaInvariants : IO Unit := do
   assertTrue "meta-capabilities" (hasSubstr specSync "capabilities = [\"dag\", \"dedup\", \"hygiene\", \"autofix\"]")
 
   -- Verify all PareLean/*.lean files import only PareLean.* (zero external packages)
-  let files ← collectLeanFiles "PareLean"
+  let files ← discoverLeanFiles "PareLean"
   assertTrue "meta-parelean-files-nonempty" (!files.isEmpty)
   for f in files do
     let content ← IO.FS.readFile f
@@ -271,6 +275,167 @@ private def testMetaInvariants : IO Unit := do
         assertTrue s!"meta-import-stdlib-only ({f}: {modName})"
           (modName.startsWith "PareLean" || modName.startsWith "Init" || modName.startsWith "Std" || modName.startsWith "Lean")
 
+private def getTempBaseDir : IO System.FilePath := do
+  for var in ["TMPDIR", "TEMP", "TMP"] do
+    if let some val ← IO.getEnv var then
+      if !val.trim.isEmpty then
+        return System.FilePath.mk val
+  return System.FilePath.mk ".lake" / "tmp-test"
+
+private def withTempDir (prefixName : String) (act : System.FilePath → IO α) : IO α := do
+  let base ← getTempBaseDir
+  let now ← IO.monoNanosNow
+  let dir := base / s!"{prefixName}-{now}"
+  IO.FS.createDirAll dir
+  try
+    act dir
+  finally
+    if ← dir.pathExists then
+      IO.FS.removeDirAll dir
+
+private def testTautologicalCheckConformance : IO Unit := do
+  -- self-comparison-flagged: x == x
+  let d1 := Soundness.checkFile Config.default "T.lean" "def f (x : Nat) : Bool := x == x\n"
+  assertEq "taut-self-eq-count" d1.length 1
+  assertEq "taut-self-eq-rule" d1.head!.ruleId "hygiene/tautological-check"
+  assertEq "taut-self-eq-sev" d1.head!.severity .error
+  assertEq "taut-self-eq-str" d1.head!.strength .hard
+  assertTrue "taut-self-eq-fp" (d1.head!.fingerprint.startsWith "sha256:")
+
+  -- constant-comparison-flagged: 1 == 1
+  let d2 := Soundness.checkFile Config.default "T.lean" "def g : Bool := 1 == 1\n"
+  assertEq "taut-const-eq-count" d2.length 1
+  assertEq "taut-const-eq-rule" d2.head!.ruleId "hygiene/tautological-check"
+
+  -- always-true-assertion-flagged: assert True
+  let d3 := Soundness.checkFile Config.default "T.lean" "def h := assert True\n"
+  assertEq "taut-assert-true-count" d3.length 1
+  assertEq "taut-assert-true-rule" d3.head!.ruleId "hygiene/tautological-check"
+
+  -- distinct-operands-pass: got == want
+  let d4 := Soundness.checkFile Config.default "T.lean" "def ok (got want : Nat) : Bool := got == want\n"
+  assertEq "taut-distinct-pass" d4.length 0
+
+  -- Vacuous Lean theorems: False → P and P → True
+  let d5 := Soundness.checkFile Config.default "T.lean" "theorem foo (P : Prop) : False → P := fun h => False.elim h\n"
+  assertEq "taut-vacuous-false-count" d5.length 1
+  assertEq "taut-vacuous-false-rule" d5.head!.ruleId "hygiene/tautological-check"
+
+  let d6 := Soundness.checkFile Config.default "T.lean" "theorem bar (P : Prop) : P → True := fun _ => trivial\n"
+  assertEq "taut-vacuous-true-count" d6.length 1
+  assertEq "taut-vacuous-true-rule" d6.head!.ruleId "hygiene/tautological-check"
+
+private def testAdversarialSoundnessAndImports : IO Unit := do
+  -- Fake sorry / admit / sorryAx / axiom / import inside strings, nested block comments, docstrings
+  let cleanAdversarial :=
+    "/- outer\n" ++
+    "   /- nested\n" ++
+    "      import Fake.Cycle\n" ++
+    "      sorry admit sorryAx\n" ++
+    "      axiom fakeAxiom : False\n" ++
+    "   -/\n" ++
+    "   sorry\n" ++
+    "-/\n" ++
+    "/-- Docstring mentioning sorry, admit, sorryAx, axiom badAx, import Bad -/\n" ++
+    "def msg : String := \"import Fake; sorry; admit; sorryAx; axiom nope\"\n"
+  assertEq "adv-clean-imports" (Dag.parseImports cleanAdversarial) []
+  assertEq "adv-clean-soundness" (Soundness.checkFile Config.default "Clean.lean" cleanAdversarial).length 0
+
+  -- Real soundness evasions: sorry in by, macro_rules, elab, and custom non-whitelisted axiom
+  let badSrc :=
+    "theorem t1 : 1 = 1 := by\n  sorry\n" ++
+    "macro_rules | `(tactic| mytac) => `(tactic| sorry)\n" ++
+    "elab \"myelab\" : tactic => do pure (); sorry\n" ++
+    "axiom myCustomAxiom : Nat\n" ++
+    "axiom propext : Prop\n" -- whitelisted in default allow_axioms
+  let badDiags := Soundness.checkFile Config.default "Bad.lean" badSrc
+  -- Expect 4 diagnostics: 3 sorry + 1 myCustomAxiom (propext is whitelisted)
+  assertEq "adv-bad-soundness-count" badDiags.length 4
+  assertTrue "adv-bad-all-soundness" (badDiags.all (fun d => d.ruleId == "lean/silenced-non-validity"))
+
+private def testDagRules : IO Unit := do
+  -- 1. Cycle detection: A -> B -> A
+  let modsCycle : Array ModuleInfo := #[
+    { relPath := "A.lean", modName := "A", imports := [(1, "B")] },
+    { relPath := "B.lean", modName := "B", imports := [(1, "A")] }
+  ]
+  let cDiags := Dag.checkDag Config.default modsCycle
+  assertEq "dag-cycle-count" cDiags.length 1
+  assertEq "dag-cycle-rule" cDiags.head!.ruleId "dag/import-cycle"
+  assertEq "dag-cycle-sev" cDiags.head!.severity .error
+
+  -- 2. Layer violation: Core (layer 0) imports Cli (layer 1)
+  let cfgLayers : Config := { dag := { layers := ["Core", "Cli"], maxTransitiveImports := 25 } }
+  let modsLayer : Array ModuleInfo := #[
+    { relPath := "Core/A.lean", modName := "Core.A", imports := [(1, "Cli.Main")] },
+    { relPath := "Cli/Main.lean", modName := "Cli.Main", imports := [] }
+  ]
+  let lDiags := Dag.checkDag cfgLayers modsLayer
+  assertEq "dag-layer-count" lDiags.length 1
+  assertEq "dag-layer-rule" lDiags.head!.ruleId "dag/layer-violation"
+
+  -- 3. Import budget: chain of 4 modules with budget = 2
+  let cfgBudget : Config := { dag := { layers := [], maxTransitiveImports := 2 } }
+  let modsBudget : Array ModuleInfo := #[
+    { relPath := "M0.lean", modName := "M0", imports := [] },
+    { relPath := "M1.lean", modName := "M1", imports := [(1, "M0")] },
+    { relPath := "M2.lean", modName := "M2", imports := [(1, "M1")] },
+    { relPath := "M3.lean", modName := "M3", imports := [(1, "M2")] }
+  ]
+  let bDiags := Dag.checkDag cfgBudget modsBudget
+  assertEq "dag-budget-count" bDiags.length 1
+  assertEq "dag-budget-rule" bDiags.head!.ruleId "dag/import-budget"
+
+private def synthesizeAcyclicRepo (root : System.FilePath) (numModules : Nat) : IO Unit := do
+  let pkgDir := root / "Pkg"
+  IO.FS.createDirAll pkgDir
+  for i in [0:numModules] do
+    let mut lines : Array String := #[]
+    if i > 0 then
+      lines := lines.push s!"import Pkg.Mod{i - 1}"
+    if i >= 2 then
+      lines := lines.push s!"import Pkg.Mod{i / 2}"
+    lines := lines.push s!"def val{i} : Nat := {i}"
+    IO.FS.writeFile (pkgDir / s!"Mod{i}.lean") (String.intercalate "\n" lines.toList ++ "\n")
+
+private def test300ModuleDagGate : IO Unit := do
+  withTempDir "pare-lean-dag300" fun dir => do
+    synthesizeAcyclicRepo dir 300
+    let cfg : Config := { dag := { layers := [], maxTransitiveImports := 0 } }
+    let t0 ← IO.monoMsNow
+    let res1 ← checkTarget dir cfg
+    let t1 ← IO.monoMsNow
+    let elapsedMs := t1 - t0
+    let res2 ← checkTarget dir cfg
+    match res1, res2 with
+    | .ok r1, .ok r2 =>
+      assertEq "dag300-errors" r1.summary.errors 0
+      assertEq "dag300-diags" r1.diagnostics.length 0
+      assertEq "dag300-deterministic-json" r1.toJson r2.toJson
+      IO.println s!"[perf] 300-module acyclic DAG check: {elapsedMs} ms"
+      assertTrue s!"dag300-under-2000ms (got {elapsedMs} ms)" (elapsedMs < 2000)
+    | _, _ => throw <| IO.userError "FAIL [dag300]: checkTarget returned error"
+
+private def testJunkDirectoryPruningGate : IO Unit := do
+  withTempDir "pare-lean-prune" fun dir => do
+    IO.FS.writeFile (dir / "Clean.lean") "def cleanVal : Nat := 42\n"
+    let baseRes ← checkTarget dir Config.default
+    -- Populate .lake and .git with fake cycles and sorry files
+    let lakeDir := dir / ".lake" / "packages" / "fake"
+    let gitDir := dir / ".git" / "objects"
+    IO.FS.createDirAll lakeDir
+    IO.FS.createDirAll gitDir
+    IO.FS.writeFile (lakeDir / "CycleA.lean") "import CycleB\ndef a : Nat := sorry\n"
+    IO.FS.writeFile (lakeDir / "CycleB.lean") "import CycleA\ndef b : Nat := admit\n"
+    IO.FS.writeFile (gitDir / "Bad.lean") "axiom badAx : False\ndef c : Nat := sorry\n"
+
+    let junkRes ← checkTarget dir Config.default
+    match baseRes, junkRes with
+    | .ok rBase, .ok rJunk =>
+      assertEq "prune-zero-diags" rJunk.diagnostics.length 0
+      assertEq "prune-identical-json" rBase.toJson rJunk.toJson
+    | _, _ => throw <| IO.userError "FAIL [prune]: checkTarget returned error"
+
 def main : IO UInt32 := do
   testSha256AndReport
   testExitCodesConformance
@@ -278,6 +443,11 @@ def main : IO UInt32 := do
   testSuppressionVisibilityConformance
   testConfigLoader
   testAdversarialDirectives
+  testTautologicalCheckConformance
+  testAdversarialSoundnessAndImports
+  testDagRules
+  test300ModuleDagGate
+  testJunkDirectoryPruningGate
   testMetaInvariants
-  IO.println "All pare-lean M0 conformance, adversarial, and meta tests passed."
+  IO.println "All pare-lean M0+M1 conformance, adversarial, pruning, 300-module DAG, and meta tests passed."
   return 0

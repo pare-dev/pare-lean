@@ -1,6 +1,10 @@
+import Std.Data.HashMap
 import PareLean.Config
+import PareLean.Dag
 import PareLean.Directives
+import PareLean.Discovery
 import PareLean.Report
+import PareLean.Soundness
 
 namespace PareLean.Cli
 
@@ -80,31 +84,45 @@ def parseArgs (args : List String) : Except String Command :=
     return .skillInstall opts
   | other :: _ => throw s!"unknown command or flag: {other}"
 
-private def ignoredDirNames : List String :=
-  [".git", ".lake", ".venv", "build", "dist", "node_modules", "target", "__pycache__"]
-
-partial def collectLeanFiles (path : System.FilePath) : IO (List System.FilePath) := do
-  if !(← path.pathExists) then
-    return []
-  if ← path.isDir then
-    let mut acc : List System.FilePath := []
-    let entries ← path.readDir
-    for entry in entries do
-      if ignoredDirNames.contains entry.fileName then
-        continue
-      let sub ← collectLeanFiles entry.path
-      acc := acc ++ sub
-    return acc
-  else if path.extension == some "lean" then
-    return [path]
-  else
-    return []
-
-private def filterBySelectIgnore (opts : CheckOptions) (diags : List Report.Diagnostic) : List Report.Diagnostic :=
+private def filterBySelectIgnore (selectPatterns ignorePatterns : List String) (diags : List Report.Diagnostic) : List Report.Diagnostic :=
   diags.filter fun d =>
-    let selected := opts.selectPatterns.isEmpty || opts.selectPatterns.any (fun p => Directives.ruleMatches p d.ruleId)
-    let ignored := opts.ignorePatterns.any (fun p => Directives.ruleMatches p d.ruleId)
+    let selected := selectPatterns.isEmpty || selectPatterns.any (fun p => Directives.ruleMatches p d.ruleId)
+    let ignored := ignorePatterns.any (fun p => Directives.ruleMatches p d.ruleId)
     selected && !ignored
+
+/-- Run the full M1 check pipeline (discovery + pruning, `dag/*`, `lean/silenced-non-validity`,
+    `hygiene/tautological-check`, inline directives & governance locks) on a directory or file. -/
+def checkTarget (root : System.FilePath) (cfg : Config.Config) (selectPatterns : List String := []) (ignorePatterns : List String := []) : IO (Except String Report.Report) := do
+  let files ← Discovery.discoverLeanFiles root cfg.project.excludeDirs
+  let mut modules : Array Dag.ModuleInfo := #[]
+  let mut fileData : Array (String × Directives.FileDirectives × List Report.Diagnostic) := #[]
+
+  for f in files do
+    let src ← IO.FS.readFile f
+    let rel := Discovery.relativePath root f
+    let modName := Discovery.moduleNameOfRelPath rel
+    let imports := Dag.parseImports src
+    let fd := Directives.scanFile src
+    let soundDiags := Soundness.checkFile cfg rel src
+    modules := modules.push { relPath := rel, modName := modName, imports := imports }
+    fileData := fileData.push (rel, fd, soundDiags)
+
+  let dagDiags := Dag.checkDag cfg modules
+  let mut dagByFile : Std.HashMap String (List Report.Diagnostic) := {}
+  for d in dagDiags do
+    let prev := (dagByFile.get? d.file).getD []
+    dagByFile := dagByFile.insert d.file (d :: prev)
+
+  let mut allDiags : List Report.Diagnostic := []
+  for (rel, fd, soundDiags) in fileData do
+    let fileDagDiags := (dagByFile.get? rel).getD []
+    let rawDiags := fileDagDiags ++ soundDiags
+    match Directives.applySuppressions cfg fd rawDiags with
+    | .ok applied => allDiags := allDiags ++ applied
+    | .error err => return .error s!"inline config error in {rel}: {err}"
+
+  let filtered := filterBySelectIgnore selectPatterns ignorePatterns allDiags
+  return .ok (Report.mkReport version specRef filtered)
 
 private def runCheck (opts : CheckOptions) : IO UInt32 := do
   let cwd ← IO.currentDir
@@ -121,22 +139,15 @@ private def runCheck (opts : CheckOptions) : IO UInt32 := do
     cfg := { cfg with governance := { cfg.governance with forbidInlineSuppressions := true } }
 
   let targetPaths := if opts.paths.isEmpty then [cwd] else opts.paths.map System.FilePath.mk
-  let mut files : List System.FilePath := []
+  let mut combinedDiags : List Report.Diagnostic := []
   for tp in targetPaths do
-    files := files ++ (← collectLeanFiles tp)
-
-  let mut allDiags : List Report.Diagnostic := []
-  for f in files do
-    let src ← IO.FS.readFile f
-    let fd := Directives.scanFile src
-    match Directives.applySuppressions cfg fd [] with
-    | .ok fileDiags => allDiags := allDiags ++ fileDiags
+    match ← checkTarget tp cfg opts.selectPatterns opts.ignorePatterns with
+    | .ok rep => combinedDiags := combinedDiags ++ rep.diagnostics
     | .error err =>
-      IO.eprintln s!"pare-lean: inline config error in {f}: {err}"
+      IO.eprintln s!"pare-lean: {err}"
       return 2
 
-  let filtered := filterBySelectIgnore opts allDiags
-  let report := Report.mkReport version specRef filtered
+  let report := Report.mkReport version specRef combinedDiags
   match opts.format with
   | .text => IO.println report.toText
   | .json => IO.println report.toJson

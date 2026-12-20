@@ -23,3 +23,15 @@ jobs:
 
       - name: Run full check (build, test, dogfood)
         run: make check
+
+  scale:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Lean
+        uses: leanprover/lean-action@v1
+
+      - name: Run 3,000-module DAG scaling gate
+        run: make test-scale

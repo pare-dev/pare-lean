@@ -6,13 +6,13 @@ inductive Severity where
   | error
   | warning
   | note
-  deriving Repr, BEq, DecidableEq
+  deriving Repr, BEq, DecidableEq, Inhabited
 
 inductive Strength where
   | hard
   | strong
   | weak
-  deriving Repr, BEq, DecidableEq
+  deriving Repr, BEq, DecidableEq, Inhabited
 
 def Severity.toString : Severity → String
   | .error => "error"
@@ -43,7 +43,7 @@ structure Diagnostic where
   message : String
   fingerprint : String
   hint : Option String := none
-  deriving Repr, BEq
+  deriving Repr, BEq, Inhabited
 
 structure Summary where
   errors : Nat := 0
