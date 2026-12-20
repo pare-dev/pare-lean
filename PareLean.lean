@@ -7,6 +7,8 @@ import PareLean.Directives
 import PareLean.Dag
 import PareLean.Soundness
 import PareLean.Dedup
+import PareLean.Verifier
+import PareLean.Autofix
 import PareLean.Cli
 
 namespace PareLean

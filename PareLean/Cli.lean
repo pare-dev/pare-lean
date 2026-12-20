@@ -1,4 +1,5 @@
 import Std.Data.HashMap
+import PareLean.Autofix
 import PareLean.Baseline
 import PareLean.Config
 import PareLean.Dag
@@ -7,6 +8,7 @@ import PareLean.Directives
 import PareLean.Discovery
 import PareLean.Report
 import PareLean.Soundness
+import PareLean.Verifier
 
 namespace PareLean.Cli
 
@@ -36,10 +38,21 @@ structure SkillInstallOptions where
   dryRun : Bool := false
   deriving Repr, BEq
 
+structure FixOptions where
+  paths : List String := []
+  diffOnly : Bool := false
+  dryRun : Bool := false
+  format : OutputFormat := .text
+  selectPatterns : List String := []
+  ignorePatterns : List String := []
+  configPath : Option String := none
+  deriving Repr, BEq
+
 inductive Command where
   | version
   | help
   | check (opts : CheckOptions)
+  | fix (opts : FixOptions)
   | skillInstall (opts : SkillInstallOptions)
   deriving Repr, BEq
 
@@ -78,6 +91,29 @@ private def parseSkillInstallArgs (args : List String) (opts : SkillInstallOptio
   | "--dry-run" :: rest => parseSkillInstallArgs rest { opts with dryRun := true }
   | flag :: _ => throw s!"unknown flag for skill install: {flag}"
 
+private def parseFixArgs (args : List String) (opts : FixOptions) : Except String FixOptions :=
+  match args with
+  | [] => return opts
+  | "--diff" :: rest => parseFixArgs rest { opts with diffOnly := true }
+  | "--dry-run" :: rest => parseFixArgs rest { opts with dryRun := true }
+  | "--format" :: fmt :: rest =>
+    match fmt with
+    | "text" => parseFixArgs rest { opts with format := .text }
+    | "json" => parseFixArgs rest { opts with format := .json }
+    | other => throw s!"invalid --format value: {other} (expected text or json)"
+  | ["--format"] => throw "missing value for --format"
+  | "--select" :: pat :: rest => parseFixArgs rest { opts with selectPatterns := opts.selectPatterns ++ [pat] }
+  | ["--select"] => throw "missing value for --select"
+  | "--ignore" :: pat :: rest => parseFixArgs rest { opts with ignorePatterns := opts.ignorePatterns ++ [pat] }
+  | ["--ignore"] => throw "missing value for --ignore"
+  | "--config" :: p :: rest => parseFixArgs rest { opts with configPath := some p }
+  | ["--config"] => throw "missing value for --config"
+  | flag :: rest =>
+    if flag.startsWith "-" then
+      throw s!"unknown flag for fix: {flag}"
+    else
+      parseFixArgs rest { opts with paths := opts.paths ++ [flag] }
+
 def parseArgs (args : List String) : Except String Command :=
   match args with
   | [] => return .help
@@ -86,6 +122,9 @@ def parseArgs (args : List String) : Except String Command :=
   | "check" :: rest => do
     let opts ← parseCheckArgs rest {}
     return .check opts
+  | "fix" :: rest => do
+    let opts ← parseFixArgs rest {}
+    return .fix opts
   | "skill" :: "install" :: rest => do
     let opts ← parseSkillInstallArgs rest {}
     return .skillInstall opts
@@ -239,18 +278,63 @@ private def runSkillInstall (opts : SkillInstallOptions) : IO UInt32 := do
   IO.println s!"installed skill to {destPath}"
   return 0
 
+private def runFix (opts : FixOptions) : IO UInt32 := do
+  let cwd ← IO.currentDir
+  let cfgRes ← Config.loadConfig (opts.configPath.map System.FilePath.mk) cwd
+  let cfg ← match cfgRes with
+    | .ok c => pure c
+    | .error err =>
+      IO.eprintln s!"pare-lean: config error: {err}"
+      return 2
+
+  let targetPaths := if opts.paths.isEmpty then [cwd] else opts.paths.map System.FilePath.mk
+  let mut totalApplied : Nat := 0
+  let mut totalRejected : Nat := 0
+  let mut diffs : Array String := #[]
+
+  for tp in targetPaths do
+    let files ← Discovery.discoverLeanFiles tp cfg.project.excludeDirs
+    for f in files do
+      let src ← IO.FS.readFile f
+      let rel := Discovery.relativePath tp f
+      let res ← Autofix.fixFile cfg rel src opts.selectPatterns opts.ignorePatterns
+      totalApplied := totalApplied + res.applied.length
+      totalRejected := totalRejected + res.rejected.length
+      if res.finalSrc != res.originalSrc then
+        if opts.diffOnly then
+          diffs := diffs.push (Autofix.unifiedDiff rel res.originalSrc res.finalSrc)
+        else if !opts.dryRun then
+          let tmpPath := System.FilePath.mk (f.toString ++ ".pare.tmp")
+          IO.FS.writeFile tmpPath res.finalSrc
+          IO.FS.rename tmpPath f
+
+  if opts.diffOnly then
+    for d in diffs do
+      IO.print d
+  else if opts.format == .json then
+    IO.println s!"\{\"applied\":{totalApplied},\"rejected\":{totalRejected}}"
+  else
+    let mode := if opts.dryRun then " (dry-run)" else ""
+    IO.println s!"pare-lean fix{mode}: {totalApplied} applied, {totalRejected} rejected"
+  return 0
+
 def usageText : String :=
   "Usage: pare-lean <command> [options]\n\n" ++
   "Commands:\n" ++
   "  check [paths...]    Run structural hygiene checks\n" ++
+  "  fix [paths...]      Run kernel-verified proof compression\n" ++
   "  skill install       Install bundled pare-lean SKILL.md\n\n" ++
   "Options:\n" ++
   "  --version, -V       Print version\n" ++
   "  --format text|json  Output format (default: text)\n" ++
   "  --fail-on-warn      Exit 1 on strong warnings\n" ++
+  "  --diff              Preview unified diff without writing (fix)\n" ++
+  "  --dry-run           Verify without writing (fix / skill install)\n" ++
   "  --select <pat>      Select rules matching pattern\n" ++
   "  --ignore <pat>      Ignore rules matching pattern\n" ++
   "  --config <path>     Explicit pare.toml path\n" ++
+  "  --baseline <path>   Explicit .pare-baseline.json path\n" ++
+  "  --update-baseline   Write current findings to baseline\n" ++
   "  --strict            Use strict preset\n" ++
   "  --forbid-inline     Forbid inline suppressions\n"
 
@@ -267,6 +351,8 @@ def run (args : List String) : IO UInt32 := do
     return 0
   | .ok (.check opts) =>
     runCheck opts
+  | .ok (.fix opts) =>
+    runFix opts
   | .ok (.skillInstall opts) =>
     runSkillInstall opts
 

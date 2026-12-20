@@ -9,11 +9,13 @@ name = "PareLean"
 [[lean_exe]]
 name = "pare-lean"
 root = "Main"
+supportInterpreter = true
 
 [[lean_exe]]
 name = "tests"
 srcDir = "tests"
 root = "TestMain"
+supportInterpreter = true
 
 [[lean_exe]]
 name = "test-scale"

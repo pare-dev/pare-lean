@@ -9,14 +9,13 @@ open PareLean.Discovery
 open PareLean.Dag
 open PareLean.Dedup
 open PareLean.Soundness
+open PareLean.Verifier
+open PareLean.Autofix
 open PareLean.Cli
 
 private def assertEq [BEq α] [Repr α] (label : String) (actual expected : α) : IO Unit := do
   if actual != expected then
     throw <| IO.userError s!"FAIL [{label}]:\n  actual:   {repr actual}\n  expected: {repr expected}"
-
-private def hasSubstr (haystack needle : String) : Bool :=
-  (haystack.splitOn needle).length > 1
 
 private def assertTrue (label : String) (cond : Bool) : IO Unit := do
   if !cond then
@@ -475,6 +474,78 @@ private def testBaselineRoundTrip : IO Unit := do
     assertEq "baseline-filters-known-keeps-new" remaining.length 1
     assertEq "baseline-remaining-rule" remaining.head!.ruleId "lean/silenced-non-validity"
 
+private def testAutofixAndKernelVerifier : IO Unit := do
+  -- 1. Positive kernel-verified compressions: dead-have, noop-tactic, collapsible-block, unused-simp-arg
+  let srcPos :=
+    "theorem tDeadHave (n : Nat) : n = n := by\n" ++
+    "  have unused : 1 = 1 := rfl\n" ++
+    "  rfl\n\n" ++
+    "theorem tNoop (n : Nat) : n = n := by\n" ++
+    "  skip\n" ++
+    "  rfl\n\n" ++
+    "theorem tFocus (n : Nat) : n = n := by\n" ++
+    "  focus rfl\n\n" ++
+    "theorem tSimp (n : Nat) : n + 0 = n := by\n" ++
+    "  simp [Nat.add_comm, Nat.add_zero]\n"
+  let res1 ← Autofix.fixFile Config.default "Pos.lean" srcPos
+  let res2 ← Autofix.fixFile Config.default "Pos.lean" srcPos
+  assertTrue "autofix-pos-applied" (res1.applied.length >= 4)
+  assertTrue "autofix-pos-removed-have" (!(hasSubstr res1.finalSrc "have unused"))
+  assertTrue "autofix-pos-removed-skip" (!(hasSubstr res1.finalSrc "skip"))
+  assertTrue "autofix-pos-removed-focus" (!(hasSubstr res1.finalSrc "focus rfl"))
+  -- Determinism of unified diff
+  let diff1 := Autofix.unifiedDiff "Pos.lean" res1.originalSrc res1.finalSrc
+  let diff2 := Autofix.unifiedDiff "Pos.lean" res2.originalSrc res2.finalSrc
+  assertEq "autofix-deterministic-diff" diff1 diff2
+  assertTrue "autofix-diff-nonempty" (!diff1.isEmpty)
+
+  -- 2. Adversarial soundness rejections via Verifier.verifyEdit
+  -- 2a. Type change (Expr.eqv false)
+  let rType ← Verifier.verifyEdit
+    "theorem t : 1 = 1 := rfl\n"
+    "theorem t : 2 = 2 := rfl\n"
+    "Adv.lean" "t" 20000
+  match rType with
+  | .rejected _ => pure ()
+  | .accepted => throw <| IO.userError "FAIL [adv-type-change]: verifier accepted changed theorem type"
+
+  -- 2b. Universe level change
+  let rUniv ← Verifier.verifyEdit
+    "def u.{a} (x : Sort a) : Sort a := x\n"
+    "def u.{a, b} (x : Sort a) : Sort a := x\n"
+    "Adv.lean" "u" 20000
+  match rUniv with
+  | .rejected _ => pure ()
+  | .accepted => throw <| IO.userError "FAIL [adv-univ-change]: verifier accepted changed universe levels"
+
+  -- 2c. Newly introduced sorryAx
+  let rSorry ← Verifier.verifyEdit
+    "theorem t : 1 = 1 := rfl\n"
+    "theorem t : 1 = 1 := sorry\n"
+    "Adv.lean" "t" 20000
+  match rSorry with
+  | .rejected _ => pure ()
+  | .accepted => throw <| IO.userError "FAIL [adv-sorry-axiom]: verifier accepted newly introduced sorryAx"
+
+  -- 2d. End-to-end Autofix rejection: removing a REQUIRED simp arg leaves source untouched
+  let srcNeeded :=
+    "def myId (n : Nat) : Nat := n\n" ++
+    "theorem tNeedArg (n : Nat) : myId n = n := by\n" ++
+    "  simp [myId]\n"
+  let resNeeded ← Autofix.fixFile Config.default "Needed.lean" srcNeeded
+  assertEq "autofix-needed-applied-zero" resNeeded.applied.length 0
+  assertTrue "autofix-needed-rejected-nonzero" (resNeeded.rejected.length >= 1)
+  assertEq "autofix-needed-untouched" resNeeded.finalSrc resNeeded.originalSrc
+
+  -- 3. Heartbeat cap gate: tight max_probe_heartbeats aborts cleanly without hanging
+  let rHb ← Verifier.verifyEdit
+    "theorem tHb (n : Nat) : n + 0 = n := by simp\n"
+    "theorem tHb (n : Nat) : n + 0 = n := by simp\n"
+    "Hb.lean" "tHb" 1
+  match rHb with
+  | .rejected _ => pure ()
+  | .accepted => throw <| IO.userError "FAIL [heartbeat-cap]: expected rejection under maxHeartbeats = 1"
+
 def main : IO UInt32 := do
   testSha256AndReport
   testExitCodesConformance
@@ -487,8 +558,9 @@ def main : IO UInt32 := do
   testDagRules
   testDedupAndBurstSmoke
   testBaselineRoundTrip
+  testAutofixAndKernelVerifier
   test300ModuleDagGate
   testJunkDirectoryPruningGate
   testMetaInvariants
-  IO.println "All pare-lean M0+M1+M1.5 conformance, adversarial, dedup, baseline, pruning, 300-module DAG, and meta tests passed."
+  IO.println "All pare-lean M0+M1+M1.5+M3 conformance, adversarial, dedup, baseline, autofix, pruning, 300-module DAG, and meta tests passed."
   return 0
