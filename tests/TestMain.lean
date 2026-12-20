@@ -326,14 +326,25 @@ private def testTautologicalCheckConformance : IO Unit := do
   assertEq "taut-compound-self-eq-count" dCompound.length 1
   assertEq "taut-compound-self-eq-rule" dCompound.head!.ruleId "hygiene/tautological-check"
 
-  -- Vacuous Lean theorems: False → P and P → True
+  -- Vacuous Lean theorems: top-level (h : False), False → P, and P → True
   let d5 := Soundness.checkFile Config.default "T.lean" "theorem foo (P : Prop) : False → P := fun h => False.elim h\n"
   assertEq "taut-vacuous-false-count" d5.length 1
   assertEq "taut-vacuous-false-rule" d5.head!.ruleId "hygiene/tautological-check"
 
+  let d5b := Soundness.checkFile Config.default "T.lean" "theorem bad (h : False) (P : Prop) : P := False.elim h\n"
+  assertEq "taut-vacuous-false-binder-count" d5b.length 1
+  assertEq "taut-vacuous-false-binder-rule" d5b.head!.ruleId "hygiene/tautological-check"
+
   let d6 := Soundness.checkFile Config.default "T.lean" "theorem bar (P : Prop) : P → True := fun _ => trivial\n"
   assertEq "taut-vacuous-true-count" d6.length 1
   assertEq "taut-vacuous-true-rule" d6.head!.ruleId "hygiene/tautological-check"
+
+  -- Regression: False nested inside return-type combinators / type args (openai/math)
+  let dNestedFalse := Soundness.checkFile Config.default "Eff.lean"
+    ("theorem ok1 : Can (ALL (α : Sort u) [ERep α] (h : False), getE (h.elim : α)) := rfl\n" ++
+     "theorem ok2 : Function.Injective (h.formMap (id : False → False)) := rfl\n" ++
+     "theorem ok3 : ∃ r : R.Form False →ₗ[ℂ] R.RegularForms False, r = r := rfl\n")
+  assertEq "taut-nested-false-pass" dNestedFalse.length 0
 
 private def testAdversarialSoundnessAndImports : IO Unit := do
   -- Fake sorry / admit / sorryAx / axiom / import inside strings, nested block comments, docstrings

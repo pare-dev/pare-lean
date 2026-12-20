@@ -1,4 +1,5 @@
 import Std.Data.HashMap
+import Std.Sync.Mutex
 import PareLean.Autofix
 import PareLean.Baseline
 import PareLean.Config
@@ -178,10 +179,30 @@ private def processFileChunk (root : System.FilePath) (cfg : Config.Config)
     | .error err => return .error s!"inline config error in {rel}: {err}"
   return .ok res
 
-/-- Run the full check pipeline streaming per file across bounded worker tasks:
+private def scanBatchSize : Nat := 64
+private def scanWorkerCount : Nat := 12
+
+private def runDynamicWorker (root : System.FilePath) (cfg : Config.Config)
+    (files : Array System.FilePath) (cursor : Std.Mutex Nat) : IO (Except String (Array (Nat × ChunkResult))) := do
+  let n := files.size
+  let mut batches : Array (Nat × ChunkResult) := #[]
+  while true do
+    let start ← cursor.atomically do
+      let cur ← get
+      set (cur + scanBatchSize)
+      return cur
+    if start >= n then
+      break
+    let stop := min n (start + scanBatchSize)
+    match ← processFileChunk root cfg files start stop with
+    | .ok cr => batches := batches.push (start, cr)
+    | .error err => return .error err
+  return .ok batches
+
+/-- Run the full check pipeline streaming per file across bounded dynamic micro-batch workers:
     tokenize once, apply per-file soundness/tautology/directive checks immediately,
     retain only compact DAG/Dedup metadata and sparse non-empty directives, and merge
-    in deterministic file-index order. -/
+    batches in deterministic file-index order. -/
 def checkTargetWithStats (root : System.FilePath) (cfg : Config.Config)
     (selectPatterns : List String := []) (ignorePatterns : List String := [])
     (baseline : Option Baseline.Baseline := none) : IO (Except String CheckResult) := do
@@ -189,32 +210,30 @@ def checkTargetWithStats (root : System.FilePath) (cfg : Config.Config)
   let files := filesList.toArray
   let n := files.size
 
-  let mut chunkResults : Array ChunkResult := #[]
-  if n < 32 then
+  let mut orderedBatches : Array (Nat × ChunkResult) := #[]
+  if n <= scanBatchSize then
     match ← processFileChunk root cfg files 0 n with
-    | .ok cr => chunkResults := #[cr]
+    | .ok cr => orderedBatches := #[(0, cr)]
     | .error err => return .error err
   else
-    let numWorkers := min 8 n
-    let chunkSize := (n + numWorkers - 1) / numWorkers
-    let mut tasks : Array (Task (Except IO.Error (Except String ChunkResult))) := #[]
-    for w in [0:numWorkers] do
-      let start := w * chunkSize
-      let stop := min n (start + chunkSize)
-      if start < stop then
-        let t ← IO.asTask (prio := .dedicated) (processFileChunk root cfg files start stop)
-        tasks := tasks.push t
+    let numWorkers := min scanWorkerCount ((n + scanBatchSize - 1) / scanBatchSize)
+    let cursor ← Std.Mutex.new (0 : Nat)
+    let mut tasks : Array (Task (Except IO.Error (Except String (Array (Nat × ChunkResult))))) := #[]
+    for _ in [0:numWorkers] do
+      let t ← IO.asTask (prio := .dedicated) (runDynamicWorker root cfg files cursor)
+      tasks := tasks.push t
     for t in tasks do
       match ← IO.ofExcept (← IO.wait t) with
-      | .ok cr => chunkResults := chunkResults.push cr
+      | .ok workerBatches => orderedBatches := orderedBatches ++ workerBatches
       | .error err => return .error err
+    orderedBatches := orderedBatches.qsort (fun a b => a.1 < b.1)
 
   let mut modules : Array Dag.ModuleInfo := #[]
   let mut allDecls : Array Dedup.DeclInfo := #[]
   let mut sparseDirectives : Std.HashMap String Directives.FileDirectives := {}
   let mut allDiags : Array Report.Diagnostic := #[]
   let mut totalEdges : Nat := 0
-  for cr in chunkResults do
+  for (_, cr) in orderedBatches do
     modules := modules ++ cr.modules
     allDecls := allDecls ++ cr.decls
     allDiags := allDiags ++ cr.diags

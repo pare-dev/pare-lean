@@ -151,19 +151,37 @@ def tokenize (src : String) : Array Token := Id.run do
 private def isArrow (t : Token) : Bool :=
   t.text == "→" || t.text == "->"
 
-/-- Check a single theorem/lemma signature slice (tokens after `:` up to `:=` or `where`)
-    for vacuous `False` hypothesis or `True` goal. -/
-private def checkTheoremSig (relPath thmName : String) (sigLine sigCol : Nat) (sigToks : Array Token) : Option Report.Diagnostic := Id.run do
+/-- Check a single theorem/lemma signature (top-level binders before `:` and return type
+    tokens after `:` up to `:=` or `where`) for vacuous `False` hypothesis or `True` goal. -/
+private def checkTheoremSig (relPath thmName : String) (sigLine sigCol : Nat)
+    (hasFalseBinder : Bool) (sigToks : Array Token) : Option Report.Diagnostic := Id.run do
+  if hasFalseBinder then
+    return some {
+      ruleId := "hygiene/tautological-check"
+      severity := .error
+      strength := .hard
+      file := relPath
+      line := sigLine
+      col := sigCol
+      message := s!"Vacuous False hypothesis in theorem `{thmName}`"
+      fingerprint := Sha256.fingerprint "hygiene/tautological-check" relPath s!"vacuous-false:{thmName}"
+      hint := some "Remove the vacuous False hypothesis or prove a non-trivial statement"
+    }
   let m := sigToks.size
   if m == 0 then
     return none
-  -- Check for `False → ...` or `(_ : False)` hypothesis
+  -- Check for top-level `False → ...` at depth 0 (never nested inside `(...)` or type args)
+  let mut depth : Nat := 0
   for k in [0:m] do
     let tk := sigToks[k]!
-    if tk.kind == .ident && tk.text == "False" then
+    if tk.text == "(" || tk.text == "[" || tk.text == "{" then
+      depth := depth + 1
+    else if (tk.text == ")" || tk.text == "]" || tk.text == "}") && depth > 0 then
+      depth := depth - 1
+    else if depth == 0 && tk.kind == .ident && tk.text == "False" then
+      let atHypStart := k == 0 || isArrow sigToks[k - 1]!
       let followedByArrow := k + 1 < m && isArrow sigToks[k + 1]!
-      let insideBinder := k > 0 && sigToks[k - 1]!.text == ":" && k + 1 < m && (sigToks[k + 1]!.text == ")" || sigToks[k + 1]!.text == "]")
-      if followedByArrow || insideBinder then
+      if atHypStart && followedByArrow then
         return some {
           ruleId := "hygiene/tautological-check"
           severity := .error
@@ -338,12 +356,16 @@ def checkTokens (cfg : Config.Config) (relPath : String) (toks : Array Token) : 
       let mut j := i + 2
       let mut depth : Nat := 0
       let mut foundColon := false
+      let mut hasFalseBinder := false
       while j < n do
         let tj := toks[j]!
         if tj.text == "(" || tj.text == "[" || tj.text == "{" then
           depth := depth + 1
         else if (tj.text == ")" || tj.text == "]" || tj.text == "}") && depth > 0 then
           depth := depth - 1
+        else if depth == 1 && tj.kind == .ident && tj.text == "False" then
+          if j > 0 && toks[j - 1]!.text == ":" && j + 1 < n && (toks[j + 1]!.text == ")" || toks[j + 1]!.text == "]") then
+            hasFalseBinder := true
         else if depth == 0 && tj.text == ":" then
           foundColon := true
           j := j + 1
@@ -359,7 +381,7 @@ def checkTokens (cfg : Config.Config) (relPath : String) (toks : Array Token) : 
             break
           sigToks := sigToks.push tj
           j := j + 1
-        if let some d := checkTheoremSig relPath thmName t.line t.col sigToks then
+        if let some d := checkTheoremSig relPath thmName t.line t.col hasFalseBinder sigToks then
           diags := diags.push d
 
     -- 5. hygiene/tautological-check: self-comparison (x == x, (x + 1) == (x + 1)) or constant comparison (1 == 1)
