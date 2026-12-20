@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [dev]
   pull_request:
     branches: [main, dev]
   workflow_dispatch:
@@ -18,8 +18,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Setup Lean & build
+      - name: Setup Lean
         uses: leanprover/lean-action@v1
 
-      - name: Verify CLI entrypoint
-        run: lake exe pare-lean --version
+      - name: Run full check (build, test, dogfood)
+        run: make check

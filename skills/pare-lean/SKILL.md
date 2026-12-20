@@ -1,3 +1,8 @@
+---
+name: pare-lean
+description: Use pare-lean to navigate module topology, detect duplicate helpers, and enforce structural, coverage, and hygiene invariants in Lean 4 repositories.
+---
+
 <!-- BEGIN MANAGED: SKILL.base.md -->
 # `pare` Structural Hygiene Skill
 
