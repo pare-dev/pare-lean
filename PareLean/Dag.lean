@@ -3,6 +3,7 @@ import PareLean.Config
 import PareLean.Discovery
 import PareLean.Report
 import PareLean.Sha256
+import PareLean.Soundness
 
 namespace PareLean.Dag
 
@@ -11,9 +12,6 @@ structure ModuleInfo where
   modName : String
   imports : List (Nat × String) -- (1-based line, imported module name)
   deriving Repr, BEq, Inhabited
-
-private def isIdentChar (c : Char) : Bool :=
-  c.isAlphanum || c == '_' || c == '.' || c == '\'' || c == '!' || c == '?'
 
 /-- Lexically scan top-of-file Lean `import <Module>` statements, ignoring
     string literals, nested `/- ... -/` block comments, `/-- ... -/` docstrings,
@@ -76,10 +74,10 @@ def parseImports (src : String) : List (Nat × String) := Id.run do
       else if c == '-' && i + 1 < n && chars[i + 1]! == '-' then
         inLineComment := true
         i := i + 2
-      else if isIdentChar c then
+      else if Soundness.isIdentCont c then
         let start := i
         let tokLine := line
-        while i < n && isIdentChar chars[i]! do
+        while i < n && Soundness.isIdentCont chars[i]! do
           i := i + 1
         let tok := String.mk ((chars.extract start i).toList)
         if expectModName then

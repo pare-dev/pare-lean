@@ -1,6 +1,8 @@
 import Std.Data.HashMap
+import PareLean.Baseline
 import PareLean.Config
 import PareLean.Dag
+import PareLean.Dedup
 import PareLean.Directives
 import PareLean.Discovery
 import PareLean.Report
@@ -8,8 +10,8 @@ import PareLean.Soundness
 
 namespace PareLean.Cli
 
-def version : String := "0.0.1"
-def specRef : String := "6ce00e6"
+def toolVersion : String := "0.0.1"
+def toolSpecRef : String := "6ce00e6"
 
 inductive OutputFormat where
   | text
@@ -23,6 +25,8 @@ structure CheckOptions where
   selectPatterns : List String := []
   ignorePatterns : List String := []
   configPath : Option String := none
+  baselinePath : Option String := none
+  updateBaseline : Bool := false
   strict : Bool := false
   forbidInline : Bool := false
   deriving Repr, BEq
@@ -57,6 +61,9 @@ private def parseCheckArgs (args : List String) (opts : CheckOptions) : Except S
   | ["--ignore"] => throw "missing value for --ignore"
   | "--config" :: p :: rest => parseCheckArgs rest { opts with configPath := some p }
   | ["--config"] => throw "missing value for --config"
+  | "--baseline" :: p :: rest => parseCheckArgs rest { opts with baselinePath := some p }
+  | ["--baseline"] => throw "missing value for --baseline"
+  | "--update-baseline" :: rest => parseCheckArgs rest { opts with updateBaseline := true }
   | flag :: rest =>
     if flag.startsWith "-" then
       throw s!"unknown flag: {flag}"
@@ -90,39 +97,67 @@ private def filterBySelectIgnore (selectPatterns ignorePatterns : List String) (
     let ignored := ignorePatterns.any (fun p => Directives.ruleMatches p d.ruleId)
     selected && !ignored
 
-/-- Run the full M1 check pipeline (discovery + pruning, `dag/*`, `lean/silenced-non-validity`,
-    `hygiene/tautological-check`, inline directives & governance locks) on a directory or file. -/
-def checkTarget (root : System.FilePath) (cfg : Config.Config) (selectPatterns : List String := []) (ignorePatterns : List String := []) : IO (Except String Report.Report) := do
+structure CheckResult where
+  discoveredFiles : Nat
+  parsedEdges : Nat
+  report : Report.Report
+  deriving Repr, BEq
+
+/-- Run the full M1.5 check pipeline (discovery + pruning, `dag/*`, `dedup/*`,
+    `lean/silenced-non-validity`, `hygiene/tautological-check`, inline directives,
+    governance locks, and optional baseline filtering) on a directory or file. -/
+def checkTargetWithStats (root : System.FilePath) (cfg : Config.Config)
+    (selectPatterns : List String := []) (ignorePatterns : List String := [])
+    (baseline : Option Baseline.Baseline := none) : IO (Except String CheckResult) := do
   let files ← Discovery.discoverLeanFiles root cfg.project.excludeDirs
   let mut modules : Array Dag.ModuleInfo := #[]
+  let mut allDecls : Array Dedup.DeclInfo := #[]
   let mut fileData : Array (String × Directives.FileDirectives × List Report.Diagnostic) := #[]
+  let mut totalEdges : Nat := 0
 
   for f in files do
     let src ← IO.FS.readFile f
     let rel := Discovery.relativePath root f
     let modName := Discovery.moduleNameOfRelPath rel
     let imports := Dag.parseImports src
+    totalEdges := totalEdges + imports.length
     let fd := Directives.scanFile src
     let soundDiags := Soundness.checkFile cfg rel src
+    let decls := Dedup.extractDecls rel src
+    allDecls := allDecls ++ decls
     modules := modules.push { relPath := rel, modName := modName, imports := imports }
     fileData := fileData.push (rel, fd, soundDiags)
 
   let dagDiags := Dag.checkDag cfg modules
-  let mut dagByFile : Std.HashMap String (List Report.Diagnostic) := {}
-  for d in dagDiags do
-    let prev := (dagByFile.get? d.file).getD []
-    dagByFile := dagByFile.insert d.file (d :: prev)
+  let dedupDiags := Dedup.checkDedup cfg allDecls
+  let mut crossByFile : Std.HashMap String (List Report.Diagnostic) := {}
+  for d in (dagDiags ++ dedupDiags) do
+    let prev := (crossByFile.get? d.file).getD []
+    crossByFile := crossByFile.insert d.file (d :: prev)
 
   let mut allDiags : List Report.Diagnostic := []
   for (rel, fd, soundDiags) in fileData do
-    let fileDagDiags := (dagByFile.get? rel).getD []
-    let rawDiags := fileDagDiags ++ soundDiags
+    let fileCrossDiags := (crossByFile.get? rel).getD []
+    let rawDiags := fileCrossDiags ++ soundDiags
     match Directives.applySuppressions cfg fd rawDiags with
     | .ok applied => allDiags := allDiags ++ applied
     | .error err => return .error s!"inline config error in {rel}: {err}"
 
   let filtered := filterBySelectIgnore selectPatterns ignorePatterns allDiags
-  return .ok (Report.mkReport version specRef filtered)
+  let finalDiags := match baseline with
+    | some b => Baseline.filterDiagnostics b filtered
+    | none => filtered
+  return .ok {
+    discoveredFiles := files.length
+    parsedEdges := totalEdges
+    report := Report.mkReport toolVersion toolSpecRef finalDiags
+  }
+
+def checkTarget (root : System.FilePath) (cfg : Config.Config)
+    (selectPatterns : List String := []) (ignorePatterns : List String := []) : IO (Except String Report.Report) := do
+  match ← checkTargetWithStats root cfg selectPatterns ignorePatterns none with
+  | .ok res => return .ok res.report
+  | .error err => return .error err
 
 private def runCheck (opts : CheckOptions) : IO UInt32 := do
   let cwd ← IO.currentDir
@@ -138,16 +173,40 @@ private def runCheck (opts : CheckOptions) : IO UInt32 := do
   if opts.forbidInline then
     cfg := { cfg with governance := { cfg.governance with forbidInlineSuppressions := true } }
 
+  let baselineFile : Option System.FilePath :=
+    match opts.baselinePath with
+    | some p => some (System.FilePath.mk p)
+    | none => cfg.project.baseline.map System.FilePath.mk
+
+  let baselineObj : Option Baseline.Baseline ←
+    if opts.updateBaseline then
+      pure none
+    else
+      match baselineFile with
+      | none => pure none
+      | some bp =>
+        if ← bp.pathExists then
+          match ← Baseline.loadFile bp with
+          | .ok b => pure (some b)
+          | .error err =>
+            IO.eprintln s!"pare-lean: baseline error: {err}"
+            return 2
+        else
+          pure none
+
   let targetPaths := if opts.paths.isEmpty then [cwd] else opts.paths.map System.FilePath.mk
   let mut combinedDiags : List Report.Diagnostic := []
   for tp in targetPaths do
-    match ← checkTarget tp cfg opts.selectPatterns opts.ignorePatterns with
-    | .ok rep => combinedDiags := combinedDiags ++ rep.diagnostics
+    match ← checkTargetWithStats tp cfg opts.selectPatterns opts.ignorePatterns baselineObj with
+    | .ok res => combinedDiags := combinedDiags ++ res.report.diagnostics
     | .error err =>
       IO.eprintln s!"pare-lean: {err}"
       return 2
 
-  let report := Report.mkReport version specRef combinedDiags
+  let report := Report.mkReport toolVersion toolSpecRef combinedDiags
+  if opts.updateBaseline then
+    let outPath := baselineFile.getD (System.FilePath.mk ".pare-baseline.json")
+    Baseline.writeFile outPath (Baseline.fromDiagnostics report.diagnostics)
   match opts.format with
   | .text => IO.println report.toText
   | .json => IO.println report.toJson
@@ -201,7 +260,7 @@ def run (args : List String) : IO UInt32 := do
     IO.eprintln s!"pare-lean: {err}"
     return 2
   | .ok .version =>
-    IO.println s!"pare-lean {version}"
+    IO.println s!"pare-lean {toolVersion}"
     return 0
   | .ok .help =>
     IO.println usageText

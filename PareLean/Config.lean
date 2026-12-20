@@ -41,11 +41,18 @@ structure DagConfig where
   maxTransitiveImports : Nat := 25
   deriving Repr, BEq
 
+structure DedupConfig where
+  minStatements : Nat := 8
+  burstThreshold : Nat := 10
+  ignoreSymbols : List String := ["main"]
+  deriving Repr, BEq
+
 structure Config where
   version : Nat := 1
   project : ProjectConfig := {}
   governance : GovernanceConfig := {}
   dag : DagConfig := {}
+  dedup : DedupConfig := {}
   leanExt : LeanExtConfig := {}
   ruleOverrides : List (String × RuleLevel) := []
   deriving Repr, BEq
@@ -232,7 +239,23 @@ private def applyEntry (cfg : Config) (sec key val : String) (allowGovernance : 
         | .error _ => return cfg
       else
         return cfg
-  | "rules.dedup" | "rules.hygiene" =>
+  | "rules.dedup" =>
+    match key with
+    | "min_statements" =>
+      return { cfg with dedup := { cfg.dedup with minStatements := ← parseNat val } }
+    | "burst_threshold" =>
+      return { cfg with dedup := { cfg.dedup with burstThreshold := ← parseNat val } }
+    | "ignore_symbols" =>
+      return { cfg with dedup := { cfg.dedup with ignoreSymbols := ← parseStringArray val } }
+    | _ =>
+      if val.trim.startsWith "\"" then
+        match parseRuleLevel val with
+        | .ok lvl =>
+          return { cfg with ruleOverrides := cfg.ruleOverrides ++ [("dedup/" ++ key, lvl)] }
+        | .error _ => return cfg
+      else
+        return cfg
+  | "rules.hygiene" =>
     let ns := sec.drop 6 -- strip "rules."
     -- Accept numeric/string/array tuning knobs or rule severity overrides
     if val.trim.startsWith "\"" then

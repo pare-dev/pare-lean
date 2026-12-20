@@ -2,10 +2,12 @@ import PareLean
 
 open PareLean
 open PareLean.Report
+open PareLean.Baseline
 open PareLean.Config
 open PareLean.Directives
 open PareLean.Discovery
 open PareLean.Dag
+open PareLean.Dedup
 open PareLean.Soundness
 open PareLean.Cli
 
@@ -275,15 +277,8 @@ private def testMetaInvariants : IO Unit := do
         assertTrue s!"meta-import-stdlib-only ({f}: {modName})"
           (modName.startsWith "PareLean" || modName.startsWith "Init" || modName.startsWith "Std" || modName.startsWith "Lean")
 
-private def getTempBaseDir : IO System.FilePath := do
-  for var in ["TMPDIR", "TEMP", "TMP"] do
-    if let some val ← IO.getEnv var then
-      if !val.trim.isEmpty then
-        return System.FilePath.mk val
-  return System.FilePath.mk ".lake" / "tmp-test"
-
 private def withTempDir (prefixName : String) (act : System.FilePath → IO α) : IO α := do
-  let base ← getTempBaseDir
+  let base ← Discovery.tempBaseDir "tmp-test"
   let now ← IO.monoNanosNow
   let dir := base / s!"{prefixName}-{now}"
   IO.FS.createDirAll dir
@@ -436,6 +431,50 @@ private def testJunkDirectoryPruningGate : IO Unit := do
       assertEq "prune-identical-json" rBase.toJson rJunk.toJson
     | _, _ => throw <| IO.userError "FAIL [prune]: checkTarget returned error"
 
+private def testDedupAndBurstSmoke : IO Unit := do
+  -- 1. Exact AST clone + duplicate symbol
+  let srcA :=
+    "def calcScore (a b c : Nat) : Nat :=\n" ++
+    "  let x := a + b\n" ++
+    "  let y := x * c\n" ++
+    "  if y == 0 then a + 1 else y + b\n"
+  let srcB :=
+    "def computeScore (p q r : Nat) : Nat :=\n" ++
+    "  let u := p + q\n" ++
+    "  let v := u * r\n" ++
+    "  if v == 0 then p + 1 else v + q\n"
+  let decls := (extractDecls "A.lean" srcA) ++ (extractDecls "B.lean" srcB)
+  let diags := checkDedup Config.default decls
+  assertTrue "dedup-exact-clone-detected" (diags.any (fun d => d.ruleId == "dedup/exact-ast-clone" && d.severity == .error))
+
+  -- 2. Duplicate symbol across files
+  let dupDecls := (extractDecls "A.lean" "def helper : Nat := 1\n") ++ (extractDecls "B.lean" "def helper : Nat := 2\n")
+  let dupDiags := checkDedup Config.default dupDecls
+  assertTrue "dedup-dup-symbol-detected" (dupDiags.any (fun d => d.ruleId == "dedup/duplicate-symbol" && d.severity == .warning))
+
+  -- 3. Burst circuit-breaker smoke (15 identical clones with burstThreshold = 3)
+  let mut burstDecls : Array DeclInfo := #[]
+  for i in [0:15] do
+    let s := s!"def dupFn{i} (a b c : Nat) : Nat :=\n  let x := a + b\n  let y := x * c\n  if y == 0 then a + 1 else y + b\n"
+    burstDecls := burstDecls ++ extractDecls s!"F{i}.lean" s
+  let cfgBurst : Config := { dedup := { minStatements := 8, burstThreshold := 3, ignoreSymbols := ["main"] } }
+  let bDiags := checkDedup cfgBurst burstDecls
+  assertEq "dedup-burst-truncated-to-summary" bDiags.length 1
+  assertEq "dedup-burst-summary-sev" bDiags.head!.severity .warning
+
+private def testBaselineRoundTrip : IO Unit := do
+  let d1 := mkSampleDiag "dag/import-cycle" 10
+  let d2 := mkSampleDiag "lean/silenced-non-validity" 20
+  let b := Baseline.fromDiagnostics [d1]
+  let json := b.toJson
+  match Baseline.fromJson json with
+  | .error e => throw <| IO.userError s!"FAIL [baseline-parse]: {e}"
+  | .ok parsed =>
+    assertEq "baseline-roundtrip" parsed b
+    let remaining := Baseline.filterDiagnostics parsed [d1, d2]
+    assertEq "baseline-filters-known-keeps-new" remaining.length 1
+    assertEq "baseline-remaining-rule" remaining.head!.ruleId "lean/silenced-non-validity"
+
 def main : IO UInt32 := do
   testSha256AndReport
   testExitCodesConformance
@@ -446,8 +485,10 @@ def main : IO UInt32 := do
   testTautologicalCheckConformance
   testAdversarialSoundnessAndImports
   testDagRules
+  testDedupAndBurstSmoke
+  testBaselineRoundTrip
   test300ModuleDagGate
   testJunkDirectoryPruningGate
   testMetaInvariants
-  IO.println "All pare-lean M0+M1 conformance, adversarial, pruning, 300-module DAG, and meta tests passed."
+  IO.println "All pare-lean M0+M1+M1.5 conformance, adversarial, dedup, baseline, pruning, 300-module DAG, and meta tests passed."
   return 0

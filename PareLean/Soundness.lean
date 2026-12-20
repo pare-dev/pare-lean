@@ -21,7 +21,7 @@ structure Token where
 private def isIdentStart (c : Char) : Bool :=
   c.isAlpha || c == '_'
 
-private def isIdentCont (c : Char) : Bool :=
+def isIdentCont (c : Char) : Bool :=
   c.isAlphanum || c == '_' || c == '.' || c == '\'' || c == '!' || c == '?'
 
 /-- Lexically tokenize Lean 4 code, skipping string literals, char literals,

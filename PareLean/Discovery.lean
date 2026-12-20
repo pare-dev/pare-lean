@@ -70,4 +70,12 @@ partial def discoverLeanFiles (root : System.FilePath) (excludePatterns : List S
   let sorted := acc.qsort (fun a b => normalizeSlashes a.toString < normalizeSlashes b.toString)
   return sorted.toList
 
+/-- Cross-platform temporary base directory for tests/tooling (never hardcoded to `/tmp`). -/
+def tempBaseDir (fallbackSubdir : String := "tmp-test") : IO System.FilePath := do
+  for var in ["TMPDIR", "TEMP", "TMP"] do
+    if let some val ← IO.getEnv var then
+      if !val.trim.isEmpty then
+        return System.FilePath.mk val
+  return System.FilePath.mk ".lake" / fallbackSubdir
+
 end PareLean.Discovery
