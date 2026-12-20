@@ -12,7 +12,7 @@ import PareLean.Verifier
 
 namespace PareLean.Cli
 
-def toolVersion : String := "0.0.1"
+def toolVersion : String := "0.1.0"
 def toolSpecRef : String := "6ce00e6"
 
 inductive OutputFormat where

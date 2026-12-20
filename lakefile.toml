@@ -1,5 +1,5 @@
 name = "pare-lean"
-version = "0.0.1"
+version = "0.1.0"
 defaultTargets = ["pare-lean"]
 testDriver = "tests"
 
