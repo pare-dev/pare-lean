@@ -79,7 +79,7 @@ def parseImports (src : String) : List (Nat × String) := Id.run do
         let tokLine := line
         while i < n && Soundness.isIdentCont chars[i]! do
           i := i + 1
-        let tok := String.mk ((chars.extract start i).toList)
+        let tok := String.ofList ((chars.extract start i).toList)
         if expectModName then
           out := out.push (importLine, tok)
           expectModName := false
@@ -144,9 +144,9 @@ private partial def strongConnect (adj : Array (Array Nat)) (v : Nat) (st : Tarj
 private def tarjanSCC (adj : Array (Array Nat)) : Array (Array Nat) := Id.run do
   let n := adj.size
   let mut st : TarjanState := {
-    indices := Array.mkArray n none
-    lowlink := Array.mkArray n 0
-    onStack := Array.mkArray n false
+    indices := Array.replicate n none
+    lowlink := Array.replicate n 0
+    onStack := Array.replicate n false
   }
   for v in [0:n] do
     if st.indices[v]!.isNone then
@@ -190,8 +190,8 @@ def checkDag (cfg : Config.Config) (modules : Array ModuleInfo) : List Report.Di
     modToIdx := modToIdx.insert modules[i]!.modName i
 
   -- Build local adjacency list and edge line lookup
-  let mut adj : Array (Array Nat) := Array.mkArray n #[]
-  let mut edgeLines : Array (Array (Nat × Nat)) := Array.mkArray n #[]
+  let mut adj : Array (Array Nat) := Array.replicate n #[]
+  let mut edgeLines : Array (Array (Nat × Nat)) := Array.replicate n #[]
   for i in [0:n] do
     let m := modules[i]!
     let mut nbrs : Array Nat := #[]
@@ -255,7 +255,7 @@ def checkDag (cfg : Config.Config) (modules : Array ModuleInfo) : List Report.Di
   -- 3. dag/import-budget (early-exit bounded BFS)
   let budget := cfg.dag.maxTransitiveImports
   if budget > 0 then
-    let mut visited : Array Nat := Array.mkArray n 0
+    let mut visited : Array Nat := Array.replicate n 0
     for i in [0:n] do
       let (cnt, vis') := countTransitiveCapped adj i budget visited (i + 1)
       visited := vis'

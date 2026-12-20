@@ -1,7 +1,10 @@
 import PareLean.Config
 import PareLean.Report
+import PareLean.StrUtil
 
 namespace PareLean.Directives
+
+open PareLean.StrUtil
 
 inductive Action where
   | ignore
@@ -26,7 +29,7 @@ structure FileDirectives where
 /-- Check whether a rule pattern (e.g. `dag/*` or `dedup/exact-ast-clone`) matches `ruleId`. -/
 def ruleMatches (pat ruleId : String) : Bool :=
   if pat.endsWith "/*" then
-    let ns := pat.dropRight 1 -- includes trailing "/"
+    let ns := dropEndStr pat 1 -- includes trailing "/"
     ruleId.startsWith ns
   else
     pat == ruleId
@@ -103,25 +106,25 @@ private def isValidRulePat (p : String) : Bool :=
 
 /-- Parse a single line comment body (text after `--`) as a `pare:` directive. -/
 def parseDirectiveLine (lineNum : Nat) (commentBody : String) : Option Directive := do
-  let t := commentBody.trim
+  let t := trimStr commentBody
   if !t.startsWith "pare:" then
     none
-  let rest := (t.drop 5).trim
+  let rest := trimStr (dropStr t 5)
   -- Split optional `-- <reason>`
   let (lhs, reasonOpt) :=
     match rest.splitOn " --" with
     | [] => (rest, none)
-    | [only] => (only.trim, none)
+    | [only] => (trimStr only, none)
     | head :: tail =>
-      let rsn := (String.intercalate " --" tail).trim
-      if rsn.isEmpty then (head.trim, none) else (head.trim, some rsn)
+      let rsn := trimStr (String.intercalate " --" tail)
+      if rsn.isEmpty then (trimStr head, none) else (trimStr head, some rsn)
   -- Split action and rule list
-  let parts := lhs.split (fun c => c == ' ' || c == '\t') |>.filter (fun s => !s.isEmpty)
+  let parts := ((lhs.split (fun c => c == ' ' || c == '\t')).toList.map (·.toString)).filter (fun s => !s.isEmpty)
   match parts with
   | actionStr :: ruleTokens =>
     let action ← parseAction actionStr
     let joinedRules := String.intercalate " " ruleTokens
-    let rules := (joinedRules.splitOn ",").map String.trim |>.filter (fun s => !s.isEmpty)
+    let rules := (joinedRules.splitOn ",").map trimStr |>.filter (fun s => !s.isEmpty)
     if rules.isEmpty || !rules.all isValidRulePat then
       none
     some { line := lineNum, action := action, rules := rules, reason := reasonOpt }
@@ -136,7 +139,7 @@ def scanFile (src : String) : FileDirectives := Id.run do
   let mut blockLines : Array String := #[]
 
   for (lineNum, body) in comments do
-    let trimmed := body.trim
+    let trimmed := trimStr body
     if inBlock then
       if trimmed == "///" then
         blocks := blocks.push (String.intercalate "\n" blockLines.toList)
@@ -144,7 +147,7 @@ def scanFile (src : String) : FileDirectives := Id.run do
         inBlock := false
       else
         -- Strip single leading space if present
-        let content := if body.startsWith " " then body.drop 1 else body
+        let content := if body.startsWith " " then dropStr body 1 else body
         blockLines := blockLines.push content
     else
       if trimmed == "/// pare" then

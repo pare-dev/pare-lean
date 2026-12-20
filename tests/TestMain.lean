@@ -1,3 +1,4 @@
+import Lean
 import PareLean
 
 open PareLean
@@ -270,9 +271,9 @@ private def testMetaInvariants : IO Unit := do
   for f in files do
     let content ← IO.FS.readFile f
     for line in content.splitOn "\n" do
-      let t := line.trim
+      let t := StrUtil.trimStr line
       if t.startsWith "import " then
-        let modName := (t.drop 7).trim
+        let modName := StrUtil.trimStr (StrUtil.dropStr t 7)
         assertTrue s!"meta-import-stdlib-only ({f}: {modName})"
           (modName.startsWith "PareLean" || modName.startsWith "Init" || modName.startsWith "Std" || modName.startsWith "Lean")
 
@@ -493,20 +494,26 @@ private def testAutofixAndKernelVerifier : IO Unit := do
   assertTrue "autofix-pos-removed-have" (!(hasSubstr res1.finalSrc "have unused"))
   assertTrue "autofix-pos-removed-skip" (!(hasSubstr res1.finalSrc "skip"))
   assertTrue "autofix-pos-removed-focus" (!(hasSubstr res1.finalSrc "focus rfl"))
+  assertTrue "autofix-pos-removed-unused-simp" (!(hasSubstr res1.finalSrc "Nat.add_comm"))
+  -- Confirm rewritten Pos.lean elaborates cleanly with ZERO errors and ZERO warnings
+  let finalProbe ← Verifier.elaborateSource res1.finalSrc "Pos.lean" 20000
+  assertEq "autofix-pos-final-no-errors" finalProbe.hasErrors false
+  assertEq "autofix-pos-final-zero-warnings" finalProbe.warnings []
   -- Determinism of unified diff
   let diff1 := Autofix.unifiedDiff "Pos.lean" res1.originalSrc res1.finalSrc
   let diff2 := Autofix.unifiedDiff "Pos.lean" res2.originalSrc res2.finalSrc
   assertEq "autofix-deterministic-diff" diff1 diff2
   assertTrue "autofix-diff-nonempty" (!diff1.isEmpty)
 
-  -- 2. Adversarial soundness rejections via Verifier.verifyEdit
+  -- 2. Adversarial soundness rejections via Verifier.verifyEdit (explicitly asserting reasons/diagnostics)
   -- 2a. Type change (Expr.eqv false)
   let rType ← Verifier.verifyEdit
     "theorem t : 1 = 1 := rfl\n"
     "theorem t : 2 = 2 := rfl\n"
     "Adv.lean" "t" 20000
   match rType with
-  | .rejected _ => pure ()
+  | .rejected reason _ =>
+    assertTrue "adv-type-change-reason" (hasSubstr reason "Expr.eqv false")
   | .accepted => throw <| IO.userError "FAIL [adv-type-change]: verifier accepted changed theorem type"
 
   -- 2b. Universe level change
@@ -515,7 +522,8 @@ private def testAutofixAndKernelVerifier : IO Unit := do
     "def u.{a, b} (x : Sort a) : Sort a := x\n"
     "Adv.lean" "u" 20000
   match rUniv with
-  | .rejected _ => pure ()
+  | .rejected _ diags =>
+    assertTrue "adv-univ-change-diag" (diags.any (fun d => hasSubstr d "unused universe parameter"))
   | .accepted => throw <| IO.userError "FAIL [adv-univ-change]: verifier accepted changed universe levels"
 
   -- 2c. Newly introduced sorryAx
@@ -524,7 +532,8 @@ private def testAutofixAndKernelVerifier : IO Unit := do
     "theorem t : 1 = 1 := sorry\n"
     "Adv.lean" "t" 20000
   match rSorry with
-  | .rejected _ => pure ()
+  | .rejected reason _ =>
+    assertTrue "adv-sorry-axiom-reason" (hasSubstr reason "sorryAx")
   | .accepted => throw <| IO.userError "FAIL [adv-sorry-axiom]: verifier accepted newly introduced sorryAx"
 
   -- 2d. End-to-end Autofix rejection: removing a REQUIRED simp arg leaves source untouched
@@ -535,6 +544,7 @@ private def testAutofixAndKernelVerifier : IO Unit := do
   let resNeeded ← Autofix.fixFile Config.default "Needed.lean" srcNeeded
   assertEq "autofix-needed-applied-zero" resNeeded.applied.length 0
   assertTrue "autofix-needed-rejected-nonzero" (resNeeded.rejected.length >= 1)
+  assertTrue "autofix-needed-simp-diag" (resNeeded.rejected.any (fun (_, msg) => hasSubstr msg "made no progress"))
   assertEq "autofix-needed-untouched" resNeeded.finalSrc resNeeded.originalSrc
 
   -- 3. Heartbeat cap gate: tight max_probe_heartbeats aborts cleanly without hanging
@@ -543,10 +553,12 @@ private def testAutofixAndKernelVerifier : IO Unit := do
     "theorem tHb (n : Nat) : n + 0 = n := by simp\n"
     "Hb.lean" "tHb" 1
   match rHb with
-  | .rejected _ => pure ()
+  | .rejected _ diags =>
+    assertTrue "heartbeat-cap-diag" (diags.any (fun d => hasSubstr d "maxHeartbeats"))
   | .accepted => throw <| IO.userError "FAIL [heartbeat-cap]: expected rejection under maxHeartbeats = 1"
 
-def main : IO UInt32 := do
+unsafe def main : IO UInt32 := do
+  PareLean.Verifier.setInitHook Lean.enableInitializersExecution
   testSha256AndReport
   testExitCodesConformance
   testGovernanceLocksConformance

@@ -2,9 +2,12 @@ import PareLean.Config
 import PareLean.Directives
 import PareLean.Report
 import PareLean.Sha256
+import PareLean.StrUtil
 import PareLean.Verifier
 
 namespace PareLean.Autofix
+
+open PareLean.StrUtil
 
 structure FixCandidate where
   ruleId : String
@@ -39,7 +42,7 @@ private def applyLineEdit (lines : Array String) (lineNum : Nat) (replacement : 
   return String.intercalate "\n" out.toList
 
 private def leadingIndent (line : String) : String :=
-  String.mk (line.toList.takeWhile (fun c => c == ' ' || c == '\t'))
+  String.ofList (line.toList.takeWhile (fun c => c == ' ' || c == '\t'))
 
 private def identOccursIn (ident text : String) : Bool := Id.run do
   let chars := text.toList.toArray
@@ -51,7 +54,7 @@ private def identOccursIn (ident text : String) : Bool := Id.run do
       let start := i
       while i < n && (chars[i]!.isAlphanum || chars[i]! == '_' || chars[i]! == '\'') do
         i := i + 1
-      let tok := String.mk ((chars.extract start i).toList)
+      let tok := String.ofList ((chars.extract start i).toList)
       if tok == ident then
         return true
     else
@@ -59,7 +62,7 @@ private def identOccursIn (ident text : String) : Bool := Id.run do
   return false
 
 private def extractDeclHeader (trimmed : String) : Option String :=
-  let parts := (trimmed.split (fun c => c == ' ' || c == '\t')).filter (fun s => !s.isEmpty)
+  let parts := ((trimmed.split (fun c => c == ' ' || c == '\t')).toList.map (·.toString)).filter (fun s => !s.isEmpty)
   match parts with
   | "theorem" :: name :: _ => some name
   | "lemma" :: name :: _ => some name
@@ -84,11 +87,11 @@ def findCandidates (src : String) : List FixCandidate := Id.run do
 
   for i in [0:n] do
     let raw := lines[i]!
-    let trimmed := raw.trim
+    let trimmed := trimStr raw
     let lineNum := i + 1
 
     if trimmed.startsWith "namespace " then
-      let ns := (trimmed.drop 10).trim
+      let ns := trimStr (dropStr trimmed 10)
       currentNamespace := if currentNamespace.isEmpty then ns else currentNamespace ++ "." ++ ns
       continue
     if trimmed.startsWith "end " || trimmed == "end" then
@@ -122,7 +125,7 @@ def findCandidates (src : String) : List FixCandidate := Id.run do
     let mut restBlock := ""
     for j in [(i + 1):n] do
       let rj := lines[j]!
-      if !rj.trim.isEmpty && !rj.startsWith " " && !rj.startsWith "\t" then
+      if !(trimStr rj).isEmpty && !rj.startsWith " " && !rj.startsWith "\t" then
         break
       restBlock := restBlock ++ "\n" ++ rj
 
@@ -137,7 +140,7 @@ def findCandidates (src : String) : List FixCandidate := Id.run do
         replacement := none
       }
       continue
-    if i > 0 && lines[i - 1]!.trim == trimmed && !trimmed.startsWith "·" then
+    if i > 0 && trimStr lines[i - 1]! == trimmed && !trimmed.startsWith "·" then
       cands := cands.push {
         ruleId := "lean/noop-tactic"
         declName := declName
@@ -150,8 +153,8 @@ def findCandidates (src : String) : List FixCandidate := Id.run do
 
     -- 2. lean/dead-have: `have <h> ... := ...` where `<h>` is unused in restBlock
     if trimmed.startsWith "have " then
-      let afterHave := (trimmed.drop 5).trim
-      let tokens := (afterHave.split (fun c => c == ' ' || c == '\t' || c == ':')).filter (fun s => !s.isEmpty)
+      let afterHave := trimStr (dropStr trimmed 5)
+      let tokens := ((afterHave.split (fun c => c == ' ' || c == '\t' || c == ':')).toList.map (·.toString)).filter (fun s => !s.isEmpty)
       if let some hName := tokens.head? then
         if hName != "_" && hName != ":=" && !identOccursIn hName restBlock then
           cands := cands.push {
@@ -170,11 +173,11 @@ def findCandidates (src : String) : List FixCandidate := Id.run do
       | [beforeAng, afterAng] =>
         match afterAng.splitOn "⟩" with
         | [bindersStr, afterClose] =>
-          let binders := (bindersStr.splitOn ",").map String.trim
+          let binders := (bindersStr.splitOn ",").map trimStr
           for bIdx in [0:binders.length] do
             let bVar := binders[bIdx]!
             if !bVar.isEmpty && bVar != "_" && !identOccursIn bVar restBlock then
-              let newBinders := binders.enum.map (fun (k, v) => if k == bIdx then "_" else v)
+              let newBinders := binders.zipIdx.map (fun (v, k) => if k == bIdx then "_" else v)
               let repLine := indent ++ beforeAng ++ "⟨" ++ String.intercalate ", " newBinders ++ "⟩" ++ afterClose
               cands := cands.push {
                 ruleId := "lean/unused-obtain-var"
@@ -194,10 +197,10 @@ def findCandidates (src : String) : List FixCandidate := Id.run do
       | [beforeBr, afterBr] =>
         match afterBr.splitOn "]" with
         | [argsStr, afterClose] =>
-          let args := (argsStr.splitOn ",").map String.trim |>.filter (fun s => !s.isEmpty)
+          let args := (argsStr.splitOn ",").map trimStr |>.filter (fun s => !s.isEmpty)
           for aIdx in [0:args.length] do
             let argName := args[aIdx]!
-            let remaining := args.enum.filter (fun (k, _) => k != aIdx) |>.map Prod.snd
+            let remaining := args.zipIdx.filter (fun (_, k) => k != aIdx) |>.map Prod.fst
             let repLine :=
               if remaining.isEmpty then
                 indent ++ "simp" ++ afterClose
@@ -216,7 +219,7 @@ def findCandidates (src : String) : List FixCandidate := Id.run do
 
     -- 5. lean/collapsible-block: `focus <tactic>` or redundant single-line `· <tactic>`
     if trimmed.startsWith "focus " then
-      let inner := (trimmed.drop 6).trim
+      let inner := trimStr (dropStr trimmed 6)
       if !inner.isEmpty then
         cands := cands.push {
           ruleId := "lean/collapsible-block"
@@ -227,7 +230,7 @@ def findCandidates (src : String) : List FixCandidate := Id.run do
           replacement := some (indent ++ inner)
         }
     else if trimmed.startsWith "· " then
-      let inner := (trimmed.drop 2).trim
+      let inner := trimStr (dropStr trimmed 2)
       if !inner.isEmpty && !hasSubstr restBlock "·" then
         cands := cands.push {
           ruleId := "lean/collapsible-block"
@@ -263,11 +266,14 @@ def fixFile (cfg : Config.Config) (relPath src : String)
   let mut applied : List FixCandidate := []
   let mut rejected : List (FixCandidate × String) := []
   let mut lineDelta : Int := 0
+  let mut modifiedOrigLines : Array Nat := #[]
 
   for c in allCands do
     if !isSelected selectPatterns ignorePatterns c.ruleId then
       continue
     if isSuppressedByDirective fd c then
+      continue
+    if modifiedOrigLines.contains c.line then
       continue
     let adjLineNat : Nat := Int.toNat (Int.ofNat c.line + lineDelta)
     if adjLineNat == 0 then
@@ -280,10 +286,12 @@ def fixFile (cfg : Config.Config) (relPath src : String)
     | .accepted =>
       currentSrc := proposedSrc
       applied := applied ++ [c]
+      modifiedOrigLines := modifiedOrigLines.push c.line
       if c.replacement.isNone then
         lineDelta := lineDelta - 1
-    | .rejected reason =>
-      rejected := rejected ++ [(c, reason)]
+    | .rejected reason diags =>
+      let detail := if diags.isEmpty then reason else reason ++ ": " ++ String.intercalate "; " diags
+      rejected := rejected ++ [(c, detail)]
 
   return {
     relPath := relPath

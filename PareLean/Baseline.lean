@@ -1,7 +1,10 @@
 import Std.Data.HashSet
 import PareLean.Report
+import PareLean.StrUtil
 
 namespace PareLean.Baseline
+
+open PareLean.StrUtil
 
 structure Entry where
   ruleId : String
@@ -55,13 +58,13 @@ private def extractJsonStringField (obj key : String) : Option String := do
 
 /-- Parse `.pare-baseline.json` produced by `Baseline.toJson`. -/
 def fromJson (content : String) : Except String Baseline := do
-  let trimmed := content.trim
+  let trimmed := trimStr content
   if !trimmed.startsWith "{" || !trimmed.endsWith "}" then
     throw "invalid baseline JSON: expected object"
   match trimmed.splitOn "\"entries\":[" with
   | [_, rest] =>
     let body := match rest.splitOn "]" with
-      | inner :: _ => inner.trim
+      | inner :: _ => trimStr inner
       | [] => ""
     if body.isEmpty then
       return { entries := [] }

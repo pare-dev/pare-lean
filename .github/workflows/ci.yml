@@ -27,18 +27,37 @@ jobs:
 
       - name: Setup Lean
         uses: leanprover/lean-action@v1
+        with:
+          build: false
+          test: false
 
       - name: Run full check (build, test, dogfood)
-        run: make check
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            lake build
+            lake test
+            lake exe pare-lean check --fail-on-warn
+          else
+            make check LAKE="$(command -v lake)"
+          fi
 
   scale:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
       - name: Setup Lean
         uses: leanprover/lean-action@v1
+        with:
+          build: false
+          test: false
 
       - name: Run 3,000-module DAG & clone-burst scaling gates
-        run: make test-scale
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          make test-scale LAKE="$(command -v lake)"

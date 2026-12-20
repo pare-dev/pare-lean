@@ -1,4 +1,8 @@
+import PareLean.StrUtil
+
 namespace PareLean.Discovery
+
+open PareLean.StrUtil
 
 def defaultIgnoredDirs : List String :=
   [".git", ".lake", ".venv", "build", "dist", "node_modules", "target", "__pycache__"]
@@ -11,13 +15,13 @@ def matchesExcludePattern (relPath segment : String) (pat : String) : Bool :=
   let p := normalizeSlashes pat
   let r := normalizeSlashes relPath
   if p.startsWith "**/" && p.endsWith "/**" then
-    let mid := (p.drop 3).dropRight 3
+    let mid := dropEndStr (dropStr p 3) 3
     segment == mid || (r.splitOn ("/" ++ mid ++ "/")).length > 1 || r.startsWith (mid ++ "/") || r == mid
   else if p.startsWith "**/" then
-    let suf := p.drop 3
+    let suf := dropStr p 3
     segment == suf || r.endsWith ("/" ++ suf) || r == suf
   else if p.endsWith "/**" then
-    let pre := p.dropRight 3
+    let pre := dropEndStr p 3
     segment == pre || r.startsWith (pre ++ "/") || r == pre
   else
     segment == p || r == p
@@ -31,7 +35,7 @@ def relativePath (root file : System.FilePath) : String :=
   let f := normalizeSlashes file.toString
   let prefixWithSlash := if r.endsWith "/" then r else r ++ "/"
   if f.startsWith prefixWithSlash then
-    f.drop prefixWithSlash.length
+    dropStr f prefixWithSlash.length
   else if f == r then
     ""
   else
@@ -39,7 +43,7 @@ def relativePath (root file : System.FilePath) : String :=
 
 def moduleNameOfRelPath (rel : String) : String :=
   let norm := normalizeSlashes rel
-  let withoutExt := if norm.endsWith ".lean" then norm.dropRight 5 else norm
+  let withoutExt := if norm.endsWith ".lean" then dropEndStr norm 5 else norm
   String.intercalate "." ((withoutExt.splitOn "/").filter (fun s => !s.isEmpty && s != "."))
 
 /-- Recursively discover `.lean` files from `root`, pruning ignored and excluded
@@ -74,7 +78,7 @@ partial def discoverLeanFiles (root : System.FilePath) (excludePatterns : List S
 def tempBaseDir (fallbackSubdir : String := "tmp-test") : IO System.FilePath := do
   for var in ["TMPDIR", "TEMP", "TMP"] do
     if let some val ← IO.getEnv var then
-      if !val.trim.isEmpty then
+      if !(trimStr val).isEmpty then
         return System.FilePath.mk val
   return System.FilePath.mk ".lake" / fallbackSubdir
 

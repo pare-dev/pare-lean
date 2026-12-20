@@ -1,3 +1,4 @@
+import PareLean.StrUtil
 import PareLean.Sha256
 import PareLean.Report
 import PareLean.Baseline

@@ -1,4 +1,8 @@
+import PareLean.StrUtil
+
 namespace PareLean.Config
+
+open PareLean.StrUtil
 
 inductive InlineConfigMode where
   | allow
@@ -88,10 +92,10 @@ private def stripComment (line : String) : String := Id.run do
   return out
 
 private def parseQuotedString (s : String) : Except String String := do
-  let t := s.trim
+  let t := trimStr s
   if !t.startsWith "\"" || !t.endsWith "\"" || t.length < 2 then
     throw s!"expected quoted string, got: {t}"
-  let inner := (t.drop 1).dropRight 1
+  let inner := dropEndStr (dropStr t 1) 1
   let mut out := ""
   let mut escaped := false
   for c in inner.toList do
@@ -113,21 +117,21 @@ private def parseQuotedString (s : String) : Except String String := do
   return out
 
 private def parseBool (s : String) : Except String Bool :=
-  match s.trim with
+  match trimStr s with
   | "true" => return true
   | "false" => return false
   | other => throw s!"expected boolean, got: {other}"
 
 private def parseNat (s : String) : Except String Nat :=
-  match s.trim.toNat? with
+  match (trimStr s).toNat? with
   | some n => return n
-  | none => throw s!"expected non-negative integer, got: {s.trim}"
+  | none => throw s!"expected non-negative integer, got: {trimStr s}"
 
 private def parseStringArray (s : String) : Except String (List String) := do
-  let t := s.trim
+  let t := trimStr s
   if !t.startsWith "[" || !t.endsWith "]" then
     throw s!"expected array, got: {t}"
-  let inner := ((t.drop 1).dropRight 1).trim
+  let inner := trimStr (dropEndStr (dropStr t 1) 1)
   if inner.isEmpty then
     return []
   let mut items : List String := []
@@ -145,12 +149,12 @@ private def parseStringArray (s : String) : Except String (List String) := do
         inStr := true
         cur := cur.push c
       else if c == ',' then
-        if !cur.trim.isEmpty then
+        if !(trimStr cur).isEmpty then
           items := items ++ [← parseQuotedString cur]
         cur := ""
       else
         cur := cur.push c
-  if !cur.trim.isEmpty then
+  if !(trimStr cur).isEmpty then
     items := items ++ [← parseQuotedString cur]
   return items
 
@@ -188,8 +192,8 @@ private def splitKeyVal (line : String) : Option (String × String) := Id.run do
   let chars := line.toList
   for c in chars do
     if c == '=' then
-      let k := (String.mk (chars.take idx)).trim
-      let v := (String.mk (chars.drop (idx + 1))).trim
+      let k := trimStr (String.ofList (chars.take idx))
+      let v := trimStr (String.ofList (chars.drop (idx + 1)))
       return some (k, v)
     idx := idx + 1
   return none
@@ -232,7 +236,7 @@ private def applyEntry (cfg : Config) (sec key val : String) (allowGovernance : 
     | "max_transitive_imports" =>
       return { cfg with dag := { cfg.dag with maxTransitiveImports := ← parseNat val } }
     | _ =>
-      if val.trim.startsWith "\"" then
+      if (trimStr val).startsWith "\"" then
         match parseRuleLevel val with
         | .ok lvl =>
           return { cfg with ruleOverrides := cfg.ruleOverrides ++ [("dag/" ++ key, lvl)] }
@@ -248,7 +252,7 @@ private def applyEntry (cfg : Config) (sec key val : String) (allowGovernance : 
     | "ignore_symbols" =>
       return { cfg with dedup := { cfg.dedup with ignoreSymbols := ← parseStringArray val } }
     | _ =>
-      if val.trim.startsWith "\"" then
+      if (trimStr val).startsWith "\"" then
         match parseRuleLevel val with
         | .ok lvl =>
           return { cfg with ruleOverrides := cfg.ruleOverrides ++ [("dedup/" ++ key, lvl)] }
@@ -256,9 +260,9 @@ private def applyEntry (cfg : Config) (sec key val : String) (allowGovernance : 
       else
         return cfg
   | "rules.hygiene" =>
-    let ns := sec.drop 6 -- strip "rules."
+    let ns := dropStr sec 6 -- strip "rules."
     -- Accept numeric/string/array tuning knobs or rule severity overrides
-    if val.trim.startsWith "\"" then
+    if (trimStr val).startsWith "\"" then
       match parseRuleLevel val with
       | .ok lvl =>
         let ruleId := ns ++ "/" ++ key
@@ -275,15 +279,15 @@ private def applyEntry (cfg : Config) (sec key val : String) (allowGovernance : 
     | "max_probe_heartbeats" =>
       return { cfg with leanExt := { cfg.leanExt with maxProbeHeartbeats := ← parseNat val } }
     | _ =>
-      if val.trim.startsWith "\"" then
+      if (trimStr val).startsWith "\"" then
         let lvl ← parseRuleLevel val
         let ruleId := "lean/" ++ key
         return { cfg with ruleOverrides := cfg.ruleOverrides ++ [(ruleId, lvl)] }
       else
         return cfg
   | "languages.lean.rules.dag" | "languages.lean.rules.dedup" | "languages.lean.rules.hygiene" =>
-    let ns := sec.drop 21 -- strip "languages.lean.rules."
-    if val.trim.startsWith "\"" then
+    let ns := dropStr sec 21 -- strip "languages.lean.rules."
+    if (trimStr val).startsWith "\"" then
       match parseRuleLevel val with
       | .ok lvl =>
         let ruleId := ns ++ "/" ++ key
@@ -299,11 +303,11 @@ def parseTomlWithBase (content : String) (base : Config) (allowGovernance : Bool
   let mut currentSec := ""
   let lines := content.splitOn "\n"
   for rawLine in lines do
-    let line := (stripComment rawLine).trim
+    let line := trimStr (stripComment rawLine)
     if line.isEmpty then
       continue
     if line.startsWith "[" && line.endsWith "]" then
-      currentSec := ((line.drop 1).dropRight 1).trim
+      currentSec := trimStr (dropEndStr (dropStr line 1) 1)
     else
       match splitKeyVal line with
       | some (k, v) =>

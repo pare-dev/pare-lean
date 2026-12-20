@@ -113,7 +113,7 @@ def jsonEscape (s : String) : String := Id.run do
         let hi := (c.toNat / 16)
         let lo := (c.toNat % 16)
         let hex (n : Nat) : Char := if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
-        out := out ++ "\\u00" ++ String.mk [hex hi, hex lo]
+        out := out ++ "\\u00" ++ String.ofList [hex hi, hex lo]
       else
         out := out.push c
   out := out.push '"'

@@ -4,8 +4,11 @@ import PareLean.Config
 import PareLean.Report
 import PareLean.Sha256
 import PareLean.Soundness
+import PareLean.StrUtil
 
 namespace PareLean.Dedup
+
+open PareLean.StrUtil
 
 structure DeclInfo where
   file : String
@@ -150,7 +153,7 @@ private def bigrams (s : String) : Array String := Id.run do
     return #[s]
   let mut out : Array String := #[]
   for i in [0:(cs.size - 1)] do
-    out := out.push (String.mk [cs[i]!, cs[i + 1]!])
+    out := out.push (String.ofList [cs[i]!, cs[i + 1]!])
   return out
 
 private def nameSimilarityPct (a b : String) : Nat :=
@@ -260,7 +263,7 @@ def checkDedup (cfg : Config.Config) (decls : Array DeclInfo) : List Report.Diag
   for idx in [0:decls.size] do
     let d := decls[idx]!
     if d.params.size >= 1 && d.normTokens.size >= minToks then
-      let pfx := d.name.take 2
+      let pfx := takeStr d.name 2
       let prev := (byPrefix.get? pfx).getD #[]
       byPrefix := byPrefix.insert pfx (prev.push idx)
 

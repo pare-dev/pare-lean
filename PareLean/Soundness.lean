@@ -112,7 +112,7 @@ def tokenize (src : String) : Array Token := Id.run do
         while i < n && isIdentCont chars[i]! do
           i := i + 1
           col := col + 1
-        let text := String.mk ((chars.extract start i).toList)
+        let text := String.ofList ((chars.extract start i).toList)
         toks := toks.push { line := line, col := startCol, kind := .ident, text := text }
       else if c.isDigit then
         let start := i
@@ -120,7 +120,7 @@ def tokenize (src : String) : Array Token := Id.run do
         while i < n && (chars[i]!.isDigit || chars[i]! == '_') do
           i := i + 1
           col := col + 1
-        let text := String.mk ((chars.extract start i).toList)
+        let text := String.ofList ((chars.extract start i).toList)
         toks := toks.push { line := line, col := startCol, kind := .number, text := text }
       else if c == '@' && i + 1 < n && chars[i + 1]! == '[' then
         toks := toks.push { line := line, col := col, kind := .punct, text := "@[" }

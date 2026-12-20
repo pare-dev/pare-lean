@@ -56,7 +56,7 @@ def hashBytes (msg : ByteArray) : String := Id.run do
   let numBlocks := padded.size / 64
   for blk in [0:numBlocks] do
     let base := blk * 64
-    let mut w : Array UInt32 := Array.mkArray 64 0
+    let mut w : Array UInt32 := Array.replicate 64 0
     for i in [0:16] do
       w := w.set! i (readUInt32BE padded (base + i * 4))
     for i in [16:64] do
