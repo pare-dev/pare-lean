@@ -474,35 +474,69 @@ private def testJunkDirectoryPruningGate : IO Unit := do
     | _, _ => throw <| IO.userError "FAIL [prune]: checkTarget returned error"
 
 private def testDedupAndBurstSmoke : IO Unit := do
-  -- 1. Exact AST clone + duplicate symbol
+  -- 1. Substantial exact AST clone (>= 32 tokens) is caught under default min_tokens = 32
   let srcA :=
-    "def calcScore (a b c : Nat) : Nat :=\n" ++
-    "  let x := a + b\n" ++
-    "  let y := x * c\n" ++
-    "  if y == 0 then a + 1 else y + b\n"
+    "def calcScore (a b c d : Nat) : Nat :=\n" ++
+    "  let x := a + b + c\n" ++
+    "  let y := x * d + a\n" ++
+    "  let z := y + b * c\n" ++
+    "  if z == 0 then a + b + 1 else z + c + d\n"
   let srcB :=
-    "def computeScore (p q r : Nat) : Nat :=\n" ++
-    "  let u := p + q\n" ++
-    "  let v := u * r\n" ++
-    "  if v == 0 then p + 1 else v + q\n"
-  let decls := (extractDecls "A.lean" srcA) ++ (extractDecls "B.lean" srcB)
-  let diags := checkDedup Config.default decls
+    "def computeScore (p q r s : Nat) : Nat :=\n" ++
+    "  let u := p + q + r\n" ++
+    "  let v := u * s + p\n" ++
+    "  let w := v + q * r\n" ++
+    "  if w == 0 then p + q + 1 else w + r + s\n"
+  let eA := extractFileDecls "A.lean" srcA
+  let eB := extractFileDecls "B.lean" srcB
+  let diags := checkDedup Config.default (eA.symbols ++ eB.symbols) (eA.clones ++ eB.clones)
   assertTrue "dedup-exact-clone-detected" (diags.any (fun d => d.ruleId == "dedup/exact-ast-clone" && d.severity == .error))
 
-  -- 2. Duplicate symbol across files
-  let dupDecls := (extractDecls "A.lean" "def helper : Nat := 1\n") ++ (extractDecls "B.lean" "def helper : Nat := 2\n")
-  let dupDiags := checkDedup Config.default dupDecls
+  -- 2. Tiny 1-line wrappers below min_tokens (32) are excluded from clones at extraction time
+  let tinyA := extractFileDecls "TinyA.lean" "lemma negA (x : Nat) : x = x := rfl\nabbrev RCoverA := Nat\n"
+  let tinyB := extractFileDecls "TinyB.lean" "lemma negB (y : Nat) : y = y := rfl\nabbrev RCoverB := Nat\n"
+  assertEq "dedup-tiny-clones-filtered-early" (tinyA.clones.size + tinyB.clones.size) 0
+  let tinyDiags := checkDedup Config.default (tinyA.symbols ++ tinyB.symbols) (tinyA.clones ++ tinyB.clones)
+  assertEq "dedup-tiny-wrappers-ignored" tinyDiags.length 0
+
+  -- 3. Namespace-qualified duplicate-symbol: A.Stage vs B.Stage pass; two A.Stage fail
+  let nsA := extractFileDecls "A.lean" "namespace A\nstructure Stage where\n  x : Nat\nend A\n"
+  let nsB := extractFileDecls "B.lean" "namespace B\nstructure Stage where\n  x : Nat\nend B\n"
+  assertEq "dedup-ns-distinct-pass" (checkDedup Config.default (nsA.symbols ++ nsB.symbols) #[]).length 0
+
+  let nsA2 := extractFileDecls "A2.lean" "namespace A\nstructure Stage where\n  x : Nat\nend A\n"
+  let nsSameDiags := checkDedup Config.default (nsA.symbols ++ nsA2.symbols) #[]
+  assertTrue "dedup-ns-same-flagged" (nsSameDiags.any (fun d => d.ruleId == "dedup/duplicate-symbol" && d.severity == .warning))
+
+  -- 4. Duplicate short root symbol across files still caught even though excluded from clones
+  let dupA := extractFileDecls "A.lean" "def helper : Nat := 1\n"
+  let dupB := extractFileDecls "B.lean" "def helper : Nat := 2\n"
+  assertEq "dedup-short-symbol-not-in-clones" (dupA.clones.size + dupB.clones.size) 0
+  let dupDiags := checkDedup Config.default (dupA.symbols ++ dupB.symbols) #[]
   assertTrue "dedup-dup-symbol-detected" (dupDiags.any (fun d => d.ruleId == "dedup/duplicate-symbol" && d.severity == .warning))
 
-  -- 3. Burst circuit-breaker smoke (15 identical clones with burstThreshold = 3)
-  let mut burstDecls : Array DeclInfo := #[]
+  -- 5. Burst circuit-breaker smoke (15 identical clones with burstThreshold = 3)
+  let mut burstClones : Array DeclInfo := #[]
   for i in [0:15] do
     let s := s!"def dupFn{i} (a b c : Nat) : Nat :=\n  let x := a + b\n  let y := x * c\n  if y == 0 then a + 1 else y + b\n"
-    burstDecls := burstDecls ++ extractDecls s!"F{i}.lean" s
+    burstClones := burstClones ++ (extractFileDecls s!"F{i}.lean" s 8).clones
   let cfgBurst : Config := { dedup := { minStatements := 8, burstThreshold := 3, ignoreSymbols := ["main"] } }
-  let bDiags := checkDedup cfgBurst burstDecls
+  let bDiags := checkDedup cfgBurst #[] burstClones
   assertEq "dedup-burst-truncated-to-summary" bDiags.length 1
   assertEq "dedup-burst-summary-sev" bDiags.head!.severity .warning
+
+  -- 6. Sharded async similar-signature matches sequential output identically
+  let sigA := extractFileDecls "SigA.lean" srcA 8
+  let sigB := extractFileDecls "SigB.lean"
+    ("def calcScore2 (a b c d : Nat) : Nat :=\n" ++
+     "  let x := a + b + c\n" ++
+     "  let y := x * d + a\n" ++
+     "  let z := y + b * c\n" ++
+     "  if z == 0 then a + b + 2 else z + c + d + 1\n") 8
+  let cfgSig : Config := { dedup := { minStatements := 8, burstThreshold := 10, ignoreSymbols := ["main"] } }
+  let seqSig := checkSimilarSignatures cfgSig (sigA.clones ++ sigB.clones)
+  let parSig ← checkSimilarSignaturesAsync cfgSig (sigA.clones ++ sigB.clones)
+  assertEq "dedup-sig-seq-eq-async" parSig seqSig
 
 private def testBaselineRoundTrip : IO Unit := do
   let d1 := mkSampleDiag "dag/import-cycle" 10

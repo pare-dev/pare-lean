@@ -145,7 +145,8 @@ structure CheckResult where
 
 private structure ChunkResult where
   modules : Array Dag.ModuleInfo := #[]
-  decls : Array Dedup.DeclInfo := #[]
+  symbols : Array Dedup.SymbolInfo := #[]
+  clones : Array Dedup.DeclInfo := #[]
   sparseDirectives : Array (String × Directives.FileDirectives) := #[]
   diags : Array Report.Diagnostic := #[]
   edges : Nat := 0
@@ -162,13 +163,14 @@ private def processFileChunk (root : System.FilePath) (cfg : Config.Config)
     let fd := Directives.scanFile src
     let toks := Soundness.tokenize src
     let soundDiags := Soundness.checkTokens cfg rel toks
-    let decls := Dedup.extractDeclsFromTokens rel toks cfg.dedup.minStatements
+    let extracted := Dedup.extractFileDeclsFromTokens rel toks cfg.dedup.minStatements
     match Directives.applySuppressions cfg fd soundDiags with
     | .ok applied =>
       res := { res with
         diags := res.diags ++ applied.toArray
         modules := res.modules.push { relPath := rel, modName := modName, imports := imports }
-        decls := res.decls ++ decls
+        symbols := res.symbols ++ extracted.symbols
+        clones := res.clones ++ extracted.clones
         edges := res.edges + imports.length
         sparseDirectives :=
           if !fd.directives.isEmpty || !fd.inlineBlocks.isEmpty then
@@ -229,20 +231,22 @@ def checkTargetWithStats (root : System.FilePath) (cfg : Config.Config)
     orderedBatches := orderedBatches.qsort (fun a b => a.1 < b.1)
 
   let mut modules : Array Dag.ModuleInfo := #[]
-  let mut allDecls : Array Dedup.DeclInfo := #[]
+  let mut allSymbols : Array Dedup.SymbolInfo := #[]
+  let mut allClones : Array Dedup.DeclInfo := #[]
   let mut sparseDirectives : Std.HashMap String Directives.FileDirectives := {}
   let mut allDiags : Array Report.Diagnostic := #[]
   let mut totalEdges : Nat := 0
   for (_, cr) in orderedBatches do
     modules := modules ++ cr.modules
-    allDecls := allDecls ++ cr.decls
+    allSymbols := allSymbols ++ cr.symbols
+    allClones := allClones ++ cr.clones
     allDiags := allDiags ++ cr.diags
     totalEdges := totalEdges + cr.edges
     for (rel, fd) in cr.sparseDirectives do
       sparseDirectives := sparseDirectives.insert rel fd
 
   let dagDiags := Dag.checkDag cfg modules
-  let dedupDiags := Dedup.checkDedup cfg allDecls
+  let dedupDiags ← Dedup.checkDedupAsync cfg allSymbols allClones
   for d in (dagDiags ++ dedupDiags) do
     let fd := (sparseDirectives.get? d.file).getD {}
     match Directives.applySuppressions cfg fd [d] with

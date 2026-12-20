@@ -46,7 +46,7 @@ structure DagConfig where
   deriving Repr, BEq
 
 structure DedupConfig where
-  minStatements : Nat := 8
+  minStatements : Nat := 32
   burstThreshold : Nat := 10
   ignoreSymbols : List String := ["main"]
   deriving Repr, BEq
@@ -245,7 +245,7 @@ private def applyEntry (cfg : Config) (sec key val : String) (allowGovernance : 
         return cfg
   | "rules.dedup" =>
     match key with
-    | "min_statements" =>
+    | "min_statements" | "min_tokens" =>
       return { cfg with dedup := { cfg.dedup with minStatements := ← parseNat val } }
     | "burst_threshold" =>
       return { cfg with dedup := { cfg.dedup with burstThreshold := ← parseNat val } }
